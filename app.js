@@ -10,7 +10,7 @@ const CFG = {
   key: 'sb_publishable_TKOn0esFhNFyVP_V-IRzng_9jLX0nuC',
   vapid: 'BNUbiXDUvBrCQ9jNINz3HB-l6SWbhPnO6JKPRXx0rdt_162OHddmY5YdWBjgbwhgrMbxLo58N2fykMe9_1c0r4A'
 };
-const APP_VERSION = '21';
+const APP_VERSION = '22';
 const sb = createClient(CFG.url, CFG.key, { auth: { persistSession: true, autoRefreshToken: true } });
 
 /* ---------------- small helpers ---------------- */
@@ -86,6 +86,8 @@ const I = {
   beads: P('M12 3a2 2 0 1 0 0 .01M7 5.5a2 2 0 1 0 0 .01M17 5.5a2 2 0 1 0 0 .01M4.5 10a2 2 0 1 0 0 .01M19.5 10a2 2 0 1 0 0 .01M6 15a2 2 0 1 0 0 .01M18 15a2 2 0 1 0 0 .01M12 14v4M10 20h4l-2 2z'),
   search: P('M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM21 21l-4.5-4.5'),
   trash: P('M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3'),
+  film: P('M4 4h16v16H4zM8 4v16M16 4v16M4 8h4M4 12h4M4 16h4M16 8h4M16 12h4M16 16h4'),
+  dice: P('M16 3h5v5M4 20L21 3M21 16v5h-5M15 15l6 6M4 4l5 5'),
   heart: P('M12 20s-7-4.5-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.5-7 10-7 10z'),
   lock: P('M6 11h12v10H6zM8 11V8a4 4 0 0 1 8 0v3'),
   pin: '<svg viewBox="0 0 24 24" width="20" height="20" fill="#8A6A2E"><path d="M12 2a7 7 0 0 0-7 7c0 5 7 13 7 13s7-8 7-13a7 7 0 0 0-7-7zm0 9.5A2.5 2.5 0 1 1 12 6.5a2.5 2.5 0 0 1 0 5z"/></svg>'
@@ -360,7 +362,7 @@ function applyTheme() {
   const meta = document.querySelector('meta[name=theme-color]'); if (meta) meta.content = night ? '#0F1030' : '#FBF6EE';
 }
 const NAV = [['today', 'home', 'Today'], ['faith', 'crescent', 'Faith'], ['study', 'cap', 'Study'], ['rel', 'heart', 'People'], ['fitness', 'dumbbell', 'Fitness'], ['more', 'more', 'More']];
-const TAB_OF = { lang: 'study', prayers: 'faith', azkar: 'faith',  search: 'more', reports: 'more', notifs: 'today', person: 'rel', azkarEdit: 'faith', duaEdit: 'faith', reminders: 'more', quran: 'faith', summary: 'more', dates: 'more', zakat: 'faith', fasts: 'faith', nazr: 'faith', notes: 'more', tasks: 'today', settings: 'more', importTimes: 'more', langs: 'study' };
+const TAB_OF = { lang: 'study', prayers: 'faith', azkar: 'faith',  search: 'more', reports: 'more', notifs: 'today', person: 'rel', azkarEdit: 'faith', duaEdit: 'faith', reminders: 'more', quran: 'faith', summary: 'more', dates: 'more', zakat: 'faith', fasts: 'faith', nazr: 'faith', notes: 'more', movies: 'more', tasks: 'today', settings: 'more', importTimes: 'more', langs: 'study' };
 const MAIN = ['today', 'faith', 'study', 'rel', 'fitness', 'more'];
 function nav() { const cur = TAB_OF[S.view] || S.view; return `${MAIN.includes(S.view) && !(S.view === 'rel' && relLocked()) ? '<button class="fab" data-act="quickAdd" aria-label="Quick add">+</button>' : ''}<nav class="nav">${NAV.map(([v, ic, l]) => `<button data-act="go" data-arg="${v}" class="${cur === v ? 'on' : ''}">${I[ic]}${l}</button>`).join('')}</nav>`; }
 function pageTop(title, backTo) { return `<div class="ph-top">${backTo ? `<button class="back" data-act="go" data-arg="${backTo}" aria-label="Back">${I.back}</button>` : ''}<h1>${esc(title)}</h1></div>`; }
@@ -385,6 +387,7 @@ function render() {
     }
   });
   if (['today', 'prayers', 'faith'].includes(S.view)) tick();
+  hydrateShots();
 }
 
 /* ---------- Today ---------- */
@@ -592,7 +595,7 @@ function miniBars(vals, dates, max, color, label) {
 
 /* ---------- More ---------- */
 function vMore() {
-  const rows = [['search', 'search', 'c2', 'Search', 'Notes, people, reminders, azkar…'], ['reports', 'chart', 'c5', 'Reports', 'Monthly, yearly and year in review'], ['summary', 'chart', 'c2', 'Weekly summary', 'This week at a glance'], ['dates', 'gift', 'c6', 'Important dates', `${items('event').length} saved`], ['notes', 'note', 'c3', 'Notes', `${items('note').length} notes`], ['reminders', 'bell', 'c6', 'My reminders', `${items('reminder').filter(m => remNext(m, today())).length} upcoming`], ['tasks', 'tasks', 'c1', 'Checklist and tasks', 'Choose what shows on Today, add your own tasks'], ['settings', 'settings', 'c2', 'Settings', 'Reminders, times, backup']];
+  const rows = [['search', 'search', 'c2', 'Search', 'Notes, people, reminders, azkar…'], ['reports', 'chart', 'c5', 'Reports', 'Monthly, yearly and year in review'], ['summary', 'chart', 'c2', 'Weekly summary', 'This week at a glance'], ['dates', 'gift', 'c6', 'Important dates', `${items('event').length} saved`], ['notes', 'note', 'c3', 'Notes', `${items('note').length} notes`], ['movies', 'film', 'c2', 'Movies', `${movies().filter(m => (m.data.status || 'want') === 'want').length} to watch${mvInbox().length ? ' · ' + mvInbox().length + ' in inbox' : ''}`], ['reminders', 'bell', 'c6', 'My reminders', `${items('reminder').filter(m => remNext(m, today())).length} upcoming`], ['tasks', 'tasks', 'c1', 'Checklist and tasks', 'Choose what shows on Today, add your own tasks'], ['settings', 'settings', 'c2', 'Settings', 'Reminders, times, backup']];
   return `<div class="page">${pageTop('More')}<div class="wrap"><div class="list">${rows.map(r => `<button class="row" data-act="go" data-arg="${r[0]}">${icon(r[1], r[2])}<span class="t"><b>${r[3]}</b><span>${r[4]}</span></span>${I.chev}</button>`).join('')}</div></div></div>`;
 }
 
@@ -797,9 +800,10 @@ function vSearch() {
     for (const d of duasList()) if (d.data.text && has(d.data.text)) R.push(['beads', "Du'a", d.data.text.slice(0, 60), '', 'goAzkar', 'duas']);
     for (const e of items('event')) if (has(e.data.title, e.data.note)) R.push(['gift', 'Date', e.data.title, `${e.data.day} ${MONL[e.data.month - 1]}`, 'sheetEvent', e.id]);
     for (const n of items('nazr')) if (has(n.data.title, n.data.note)) R.push(['hand', 'Nazr', n.data.title, `${n.data.done} of ${n.data.total}`, 'sheetNazr', n.id]);
+    for (const m of items('movie')) if (has(m.data.title, m.data.note, m.data.src, m.data.review, (m.data.genres || []).join(' '))) R.push(['film', m.data.inbox ? 'Movies inbox' : mvTypeTxt(m.data.type), m.data.title || m.data.note || 'Screenshot', m.data.inbox ? '' : (MV_ST.find(x => x[0] === (m.data.status || 'want')) || [])[1], 'sheetMovie', m.id]);
     for (const l of items('language')) if (has(l.data.name)) R.push(['lang', 'Language', l.data.name, l.data.minutes + ' min a day', 'sheetLang', l.id]);
   }
-  return `<div class="page">${pageTop('Search', 'more')}<div class="wrap"><input class="inp" type="search" placeholder="Search notes, people, reminders, azkar…" value="${esc(S.q || '')}" data-on="search">
+  return `<div class="page">${pageTop('Search', 'more')}<div class="wrap"><input class="inp" type="search" placeholder="Search notes, people, movies, reminders…" value="${esc(S.q || '')}" data-on="search">
   <div class="list">${q.length < 2 ? '<div class="empty">Type at least 2 letters</div>' : R.length ? R.map(r => `<button class="row" data-act="${r[4]}" data-arg="${r[5]}">${icon(r[0], 'c2')}<span class="t"><b>${esc(r[2])}</b><span>${r[1]}${r[3] ? ' · ' + esc(r[3]) : ''}</span></span></button>`).join('') : '<div class="empty">No results</div>'}</div>
   <p class="small muted center mt">Du'a pages saved as pictures can't be searched.</p></div></div>`;
 }
@@ -983,9 +987,168 @@ function vImport() {
   </div></div>`;
 }
 
+/* ================= MOVIES ================= */
+// Movies and series to watch. Each one is an item of kind 'movie'. Screenshots are shrunk on the phone and kept
+// in the private 'rise-movies' storage folder (see rise-movies.sql); entries saved from the inbox have inbox: true.
+const MV_GENRES = ['Action', 'Adventure', 'Animation', 'Comedy', 'Crime', 'Documentary', 'Drama', 'Family', 'Fantasy', 'Heist', 'History', 'Horror', 'Mystery', 'Romance', 'Sci-fi', 'Thriller', 'War'];
+const MV_ST = [['want', 'Want to watch'], ['watching', 'Watching'], ['watched', 'Watched']];
+const MV_WHERE = ['Instagram', 'TikTok', 'YouTube', 'Friend', 'Netflix', 'Shahid', 'OSN+', 'Prime Video', 'Disney+', 'Apple TV+'];
+const movies = () => items('movie').filter(m => !m.data.inbox);
+const mvInbox = () => items('movie').filter(m => m.data.inbox).sort((a, b) => a.created_at < b.created_at ? 1 : -1);
+const mvTypeTxt = t => t === 'series' ? 'Series' : 'Movie';
+const mvStars = r => r ? `<span class="mv-stars">${'★'.repeat(r)}<i>${'★'.repeat(5 - r)}</i></span>` : '';
+function mvAllGenres() { // the usual genres first, then any you added yourself
+  const extra = new Set(); for (const m of items('movie')) for (const g of m.data.genres || []) if (!MV_GENRES.includes(g)) extra.add(g);
+  return [...MV_GENRES, ...[...extra].sort()];
+}
+function mvMatch(m) { const t = S.mvType || 'all', gs = S.mvGenres || []; return (t === 'all' || (m.data.type || 'movie') === t) && (!gs.length || (m.data.genres || []).some(g => gs.includes(g))); }
+
+/* ---------- screenshots ---------- */
+const SHOT = {}, SHOT_P = {}; // path -> picture ready to show
+let MVS = null; // screenshot chosen in the open sheet: { blob, url } or { removed: true }
+async function shotUrl(path) {
+  if (SHOT[path]) return SHOT[path];
+  if (SHOT_P[path]) return SHOT_P[path];
+  return (SHOT_P[path] = (async () => {
+    let blob = null; const key = 'https://rise.local/shots/' + path;
+    try { const c = await caches.open('rise-shots'), hit = await c.match(key); if (hit) blob = await hit.blob(); } catch { }
+    if (!blob) { const { data, error } = await sb.storage.from('rise-movies').download(path); if (error) { delete SHOT_P[path]; throw error; } blob = data; try { const c = await caches.open('rise-shots'); await c.put(key, new Response(blob, { headers: { 'content-type': 'image/jpeg' } })); } catch { } }
+    return (SHOT[path] = URL.createObjectURL(blob));
+  })());
+}
+const shotImg = path => `<img data-shot="${esc(path)}" ${SHOT[path] ? `src="${SHOT[path]}"` : ''} alt="">`;
+function hydrateShots() {
+  for (const im of $$('img[data-shot]')) { if (im.getAttribute('src')) continue; const p = im.dataset.shot;
+    shotUrl(p).then(u => { for (const x of $$('img[data-shot]')) if (x.dataset.shot === p && !x.getAttribute('src')) x.src = u; }).catch(() => { }); }
+}
+function shrinkShot(file) { // keeps screenshots small: at most 640 px wide, saved as a light JPEG
+  return new Promise((res, rej) => { const u = URL.createObjectURL(file), im = new Image(); im.onload = () => {
+    const k = Math.min(1, 640 / im.width, 1500 / im.height), w = Math.round(im.width * k), h = Math.round(im.height * k), c = document.createElement('canvas'); c.width = w; c.height = h;
+    c.getContext('2d').drawImage(im, 0, 0, w, h); URL.revokeObjectURL(u); c.toBlob(b => b ? res(b) : rej(new Error('shrink')), 'image/jpeg', 0.72); }; im.onerror = e => { URL.revokeObjectURL(u); rej(e); }; im.src = u; });
+}
+async function mvApplyShot(data, oldPath, act) { // uploads a newly chosen screenshot; false if it could not be saved
+  if (MVS?.removed) data.shot = '';
+  if (MVS?.blob) {
+    const btn = $(`#sheet-root [data-act="${act}"]`); if (btn) { btn.disabled = true; btn.textContent = 'Uploading…'; }
+    const path = `${S.user.id}/${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}.jpg`;
+    const { error } = await sb.storage.from('rise-movies').upload(path, MVS.blob, { contentType: 'image/jpeg', upsert: false });
+    if (error) { if (btn) { btn.disabled = false; btn.textContent = 'Save'; } console.warn(error); toast(/bucket|not found/i.test(error.message || '') ? 'Screenshots need one setup step first (rise-movies.sql)' : navigator.onLine ? "Couldn't upload the screenshot" : "You're offline · screenshots can be added when you're online"); return false; }
+    try { const c = await caches.open('rise-shots'); await c.put('https://rise.local/shots/' + path, new Response(MVS.blob, { headers: { 'content-type': 'image/jpeg' } })); } catch { }
+    SHOT[path] = MVS.url; data.shot = path;
+  }
+  if (oldPath && oldPath !== data.shot) sb.storage.from('rise-movies').remove([oldPath]).catch(() => { });
+  return true;
+}
+function mvShotBox(path) {
+  const cur = MVS?.url ? `<button type="button" class="mv-prev" data-act="mvViewNew"><img src="${MVS.url}" alt=""></button>` : path && !MVS?.removed ? `<button type="button" class="mv-prev" data-act="mvView" data-arg="${esc(path)}">${shotImg(path)}</button>` : '';
+  return `${cur ? `<div class="hstack" style="align-items:flex-end">${cur}<button type="button" class="link" data-act="mvShotDel">Remove screenshot</button></div>` : ''}
+  <input type="file" accept="image/*" data-on="mvFile" ${cur ? 'style="margin-top:10px"' : ''}><div class="small muted" style="margin-top:4px">It is made smaller before uploading to save space.</div>`;
+}
+function mvRefreshShot() { const b = $('#mv-shot-box'); if (b) { b.innerHTML = mvShotBox(b.dataset.path); hydrateShots(); } }
+
+/* ---------- screen ---------- */
+function vMovies() {
+  const tab = S.mvTab || 'want', type = S.mvType || 'all', gs = S.mvGenres || [], all = movies(), inbox = mvInbox();
+  const inTab = s => all.filter(m => (m.data.status || 'want') === s && mvMatch(m));
+  const sorters = { want: (a, b) => a.created_at < b.created_at ? 1 : -1, watching: (a, b) => (b.data.updated || '') > (a.data.updated || '') ? 1 : -1, watched: (a, b) => (b.data.watchedAt || '') + (b.data.updated || '') > (a.data.watchedAt || '') + (a.data.updated || '') ? 1 : -1 };
+  const L = inTab(tab).sort(sorters[tab]), wantN = inTab('want').length;
+  const used = mvAllGenres().filter(g => gs.includes(g) || all.some(m => (m.data.genres || []).includes(g)));
+  const thumb = m => `<span class="mv-th">${m.data.shot ? shotImg(m.data.shot) : I.film}</span>`;
+  const row = m => { const d = m.data, ser = d.type === 'series';
+    const line2 = [mvTypeTxt(d.type), (d.genres || []).join(', '), d.src].filter(Boolean).join(' · ');
+    const line3 = d.status === 'watched' ? `${mvStars(d.rating)}${d.review ? ' ' + esc(d.review) : ''}` : ser && (d.season || d.ep) ? `Stopped at season ${d.season || 1} · episode ${d.ep || 0}` : d.note ? esc(d.note) : '';
+    return `<div class="row">${thumb(m)}<button class="t" style="text-align:left" data-act="sheetMovie" data-arg="${m.id}"><b>${esc(d.title)}</b><span>${esc(line2)}</span>${line3 ? `<span>${line3}</span>` : ''}</button>${d.status === 'watching' && ser ? `<button class="btn sm sec2" data-act="mvEp" data-arg="${m.id}">+1 ep</button>` : ''}</div>`; };
+  const empty = { want: 'Nothing here yet. Add a movie or turn a screenshot into an entry.', watching: 'Nothing you are watching right now', watched: 'Movies and series you finish will appear here' }[tab];
+  return `<div class="page">${pageTop('Movies', 'more')}<div class="wrap">
+  <div class="two"><button class="btn" data-act="sheetMvInbox">${I.plus.replace('<svg', '<svg width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"')}Screenshot</button><button class="btn sec2" data-act="sheetMovie">Add entry</button></div>
+  ${inbox.length ? `<div class="h2">Inbox · ${inbox.length}</div><div class="list">${inbox.map(m => `<button class="row" data-act="sheetMovie" data-arg="${m.id}">${thumb(m)}<span class="t"><b>${esc(m.data.note || 'Screenshot')}</b><span>Saved ${fmtDate(m.created_at.slice(0, 10))} · tap to turn it into an entry</span></span>${I.chev}</button>`).join('')}</div>` : ''}
+  <div class="h2">My list</div>
+  <div class="tabs mt" style="margin-bottom:8px">${[['all', 'All'], ['movie', 'Movies'], ['series', 'Series']].map(([k, l]) => `<button class="${type === k ? 'on' : ''}" data-act="mvType" data-arg="${k}">${l}</button>`).join('')}</div>
+  ${used.length ? `<div class="wrapchips mv-gen">${used.map(g => `<button class="pick ${gs.includes(g) ? 'on' : ''}" data-act="mvGenre" data-arg="${esc(g)}">${esc(g)}</button>`).join('')}${gs.length ? '<button class="link" data-act="mvClear">Clear</button>' : ''}</div>` : ''}
+  <button class="btn full mt" data-act="mvPick" ${wantN ? '' : 'disabled style="opacity:.5"'}>${I.dice.replace('<svg', '<svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"')}Pick one for me</button>
+  <p class="small muted center" style="margin-top:6px">${wantN ? `Chooses from ${plural(wantN, 'title')} in Want to watch${type !== 'all' || gs.length ? ' that match your filters' : ''}` : 'Add something to Want to watch first'}</p>
+  <div class="tabs mv-st mt">${MV_ST.map(([k, l]) => `<button class="${tab === k ? 'on' : ''}" data-act="mvTab" data-arg="${k}">${l}<small>${inTab(k).length}</small></button>`).join('')}</div>
+  <div class="list" style="margin-top:0">${L.length ? L.map(row).join('') : `<div class="empty">${type !== 'all' || gs.length ? 'Nothing matches these filters' : empty}</div>`}</div>
+  </div></div>`;
+}
+
+/* ---------- sheets and actions ---------- */
+const MV_ACT = {
+  sheetMvInbox() {
+    MVS = null;
+    openSheet(`<h2>Add screenshot</h2><p class="small muted">Save it now and sort it out later.</p>
+    ${fld('Screenshot', '<div id="mv-shot-box" data-path="">' + mvShotBox('') + '</div>')}
+    ${fld('Note', inp('note', '', 'text', 'placeholder="e.g. Instagram heist reel"'))}
+    <div class="actions"><button class="btn" data-act="saveMvInbox">Save to inbox</button></div>`);
+  },
+  async saveMvInbox() {
+    const note = val('note'); if (!MVS?.blob && !note) return toast('Choose a screenshot or write a note');
+    const data = { inbox: true, note, shot: '', type: 'movie', genres: [], status: 'want', updated: new Date().toISOString() };
+    if (!await mvApplyShot(data, '', 'saveMvInbox')) return;
+    addItem('movie', data); MVS = null; done('Saved to your inbox');
+  },
+  sheetMovie(id) {
+    const m = id ? item(id) : null, d = m?.data || {}, type = d.type || 'movie', st = d.status || 'want', r = +d.rating || 0;
+    const gl = mvAllGenres().map(g => [esc(g), esc(g)]), srcs = [...new Set([...MV_WHERE, ...items('movie').map(x => x.data.src).filter(Boolean)])];
+    MVS = null;
+    openSheet(`<h2>${d.inbox ? 'Turn into entry' : m ? 'Edit' : 'Add movie or series'}</h2><div id="mvmode" data-type="${type}" data-st="${st}">
+    ${fld('Title', inp('title', d.title || '', 'text', 'placeholder="e.g. Money Heist"'))}
+    ${fld('Movie or series', picks('mvtype', [['movie', 'Movie'], ['series', 'Series']], [type], false))}
+    ${fld('Genres (pick one or more)', picks('mvg', gl, (d.genres || []).map(esc)) + inp('newg', '', 'text', 'placeholder="Another genre? Type it here" style="margin-top:8px"'))}
+    ${fld('Where I saw it', inp('src', d.src || '', 'text', 'list="mv-src" placeholder="e.g. Instagram reel"') + `<datalist id="mv-src">${srcs.map(s => `<option value="${esc(s)}">`).join('')}</datalist>`)}
+    ${fld('Note', `<textarea name="note" rows="2" style="min-height:64px">${esc(d.note || '')}</textarea>`)}
+    ${fld('Screenshot (optional)', `<div id="mv-shot-box" data-path="${esc(d.shot || '')}">${mvShotBox(d.shot || '')}</div>`)}
+    ${fld('Status', picks('mvst', MV_ST, [st], false))}
+    <div class="only-series"><div class="two">${fld('Stopped at season', inp('season', d.season ?? '', 'number', 'min="1" inputmode="numeric" placeholder="1"'))}${fld('Episode', inp('ep', d.ep ?? '', 'number', 'min="0" inputmode="numeric" placeholder="0"'))}</div></div>
+    <div class="only-watched">${fld('My rating', `<div class="stars">${[1, 2, 3, 4, 5].map(i => `<button type="button" class="star ${i <= r ? 'lit' : ''} ${i === r ? 'on' : ''}" data-pick="mvrate" data-multi="0" data-v="${i}" aria-label="${i} out of 5">★</button>`).join('')}</div>`)}
+    ${fld('Short review', inp('review', d.review || '', 'text', 'placeholder="One line about it"'))}</div>
+    </div>${saveBtns('saveMovie', id || '', id ? 'delMovie' : '')}`);
+  },
+  async saveMovie(id) {
+    const title = val('title'); if (!need(title, 'Enter the title')) return;
+    const old = id ? item(id) : null, od = old?.data || {}, all = mvAllGenres();
+    const extra = val('newg').split(',').map(s => s.trim()).filter(Boolean).map(s => all.find(g => g.toLowerCase() === s.toLowerCase()) || s[0].toUpperCase() + s.slice(1));
+    const type = picked('mvtype')[0] || 'movie', status = picked('mvst')[0] || 'want';
+    const data = { ...od, inbox: false, title, type, genres: [...new Set([...picked('mvg'), ...extra])], src: val('src'), note: val('note'), status,
+      season: type === 'series' ? num('season') : null, ep: type === 'series' ? num('ep') : null, rating: +picked('mvrate')[0] || null, review: val('review'), updated: new Date().toISOString() };
+    if (status === 'watched' && od.status !== 'watched') data.watchedAt = today();
+    if (!await mvApplyShot(data, od.shot || '', 'saveMovie')) return;
+    id ? updItem(id, data) : addItem('movie', data); MVS = null;
+    if (!od.status || od.inbox || od.status !== status) S.mvTab = status;
+    done(od.inbox ? 'Added to your list' : id ? 'Saved' : 'Added');
+  },
+  delMovie(id) {
+    const path = item(id)?.data.shot; closeSheet(); deleteWithUndo(id, 'Deleted'); render();
+    if (path) setTimeout(() => { if (!item(id)) sb.storage.from('rise-movies').remove([path]).catch(() => { }); }, 9000);
+  },
+  mvShotDel() { MVS = { removed: true }; mvRefreshShot(); },
+  mvView(path) { shotUrl(path).then(openViewer).catch(() => toast(navigator.onLine ? "Couldn't load the screenshot" : 'Connect to the internet once to see this screenshot')); },
+  mvViewNew() { if (MVS?.url) openViewer(MVS.url); },
+  mvTab(k) { S.mvTab = k; render(); },
+  mvType(k) { S.mvType = k; render(); },
+  mvGenre(g) { const gs = S.mvGenres || []; S.mvGenres = gs.includes(g) ? gs.filter(x => x !== g) : [...gs, g]; render(); },
+  mvClear() { S.mvGenres = []; render(); },
+  mvEp(id) { const d = item(id).data, s = d.season || 1, e = (d.ep || 0) + 1; updItem(id, { season: s, ep: e, updated: new Date().toISOString() }); render(); toast(`Now at season ${s} · episode ${e}`); },
+  mvPick(last) {
+    const pool = movies().filter(m => (m.data.status || 'want') === 'want' && mvMatch(m));
+    if (!pool.length) return toast('Nothing in Want to watch matches your filters');
+    const choices = pool.length > 1 ? pool.filter(m => m.id !== last) : pool, m = choices[Math.floor(Math.random() * choices.length)], d = m.data;
+    openSheet(`<h2>Watch this</h2><div class="mv-pick">${d.shot ? `<button class="mv-big" data-act="mvView" data-arg="${esc(d.shot)}">${shotImg(d.shot)}</button>` : ''}
+    <div class="center"><div style="font-size:24px;font-weight:600;margin-top:10px">${esc(d.title)}</div><div class="small muted" style="margin-top:4px">${esc([mvTypeTxt(d.type), (d.genres || []).join(', '), d.src].filter(Boolean).join(' · '))}</div>${d.note ? `<p class="mt">${esc(d.note)}</p>` : ''}</div></div>
+    <p class="small muted center mt">Picked from ${plural(pool.length, 'title')}</p>
+    <div class="actions">${pool.length > 1 ? `<button class="btn sec2" data-act="mvPick" data-arg="${m.id}">Pick again</button>` : ''}<button class="btn" data-act="mvStart" data-arg="${m.id}">Start watching</button></div>`);
+  },
+  mvStart(id) { const d = item(id).data; updItem(id, { status: 'watching', updated: new Date().toISOString(), ...(d.type === 'series' && !d.season ? { season: 1, ep: 0 } : {}) }); S.mvTab = 'watching'; done('Enjoy! Moved to Watching'); }
+};
+const MV_ON = {
+  async mvFile(el) { const f = el.files && el.files[0]; if (!f) return;
+    try { const blob = await shrinkShot(f); if (MVS?.url) URL.revokeObjectURL(MVS.url); MVS = { blob, url: URL.createObjectURL(blob) }; mvRefreshShot(); }
+    catch (e) { console.warn(e); toast("Couldn't open that picture"); } }
+};
+
 /* ================= SHEETS ================= */
-function openSheet(html) { $('#sheet-root').innerHTML = `<div class="sheet-bg" data-act="closeBg"><div class="sheet" role="dialog"><div class="grab"></div>${html}</div></div>`; }
-function closeSheet() { if (isRecording()) stopRecording(); stopPlayback(); PH = null; $('#sheet-root').innerHTML = ''; }
+function openSheet(html) { $('#sheet-root').innerHTML = `<div class="sheet-bg" data-act="closeBg"><div class="sheet" role="dialog"><div class="grab"></div>${html}</div></div>`; hydrateShots(); }
+function closeSheet() { if (isRecording()) stopRecording(); stopPlayback(); PH = null; MVS = null; $('#sheet-root').innerHTML = ''; }
 const val = n => { const el = $(`#sheet-root [name="${n}"]`); return el ? el.value.trim() : ''; };
 const num = n => { const v = val(n); return v === '' ? null : +v; };
 const picked = n => $$(`#sheet-root [data-pick="${n}"].on`).map(b => b.dataset.v);
@@ -1143,7 +1306,7 @@ const SHEETS = {
       ${b('qaWater', '0.25', 'drop', 'c4', '+0.25 L water')}${b('qaWater', '0.5', 'drop', 'c4', '+0.5 L water')}
       ${b('sheetQuran', t, 'book', 'c3', 'Quran reading')}${b('sheetCardio', t, 'walk', 'c5', 'Cardio')}
       ${b('sheetReminder', '', 'bell', 'c6', 'Reminder')}${b('sheetNote', '', 'note', 'c3', 'Note')}
-      ${b('sheetSleep', t, 'moon', 'c2', 'Sleep')}${isGymDay(t) ? b('sheetGym', t, 'dumbbell', 'c1', 'Gym check-in') : b('sheetTask', '', 'tasks', 'c1', 'Task')}
+      ${b('sheetSleep', t, 'moon', 'c2', 'Sleep')}${b('sheetMvInbox', '', 'film', 'c2', 'Movie screenshot')}${isGymDay(t) ? b('sheetGym', t, 'dumbbell', 'c1', 'Gym check-in') : b('sheetTask', '', 'tasks', 'c1', 'Task')}
       ${ls.map(l => b('sheetLangLog', l.id, 'lang', 'c5', esc(l.data.name))).join('')}</div>`);
   },
   sheetQadaAdd() { openSheet(`<h2>Add older missed prayers</h2><p class="small muted">For prayers missed before you started using Rise.</p>${fld('Prayer', picks('prayer', PR.map(p => [p, PN[p]]), ['fajr'], false))}${fld('How many', inp('count', '', 'number', 'inputmode="numeric"'))}${saveBtns('saveQadaAdd')}`); },
@@ -1363,7 +1526,7 @@ const ACT = {
   authMode(m) { authMode = m; renderAuth(); },
   doAuth
 };
-Object.assign(ACT, SHEETS);
+Object.assign(ACT, SHEETS, MV_ACT);
 const ON = {
   relNote(el) { const id = el.dataset.arg; clearTimeout(ON._r); ON._r = setTimeout(() => updItem(id, { notes: el.value }), 700); },
   search(el) { S.q = el.value; render(); },
@@ -1371,6 +1534,7 @@ const ON = {
   async phFile(el) { const f = el.files && el.files[0]; if (!f) return; if (f.size > 15e6) return toast('That file is too big (max 15 MB)');
     try { toast('Preparing voice note…'); const r = await prepareAudio(f); PH = { ...r }; phRefresh(); toast('Voice note added'); } catch (e) { console.warn(e); toast("This file can't be played on this phone. Try Record instead."); } },
   dayNote(el) { const d = el.dataset.arg; clearTimeout(ON._n); ON._n = setTimeout(() => setDay(d, x => { x.note = el.value; }), 700); },
+  ...MV_ON,
   pageSurah(el) { const p = +el.value; if (p >= 1 && p <= 604) { const s = $('#sheet-root [name=surah]'); if (s) s.value = surahForPage(p); } }
 };
 document.addEventListener('click', e => {
@@ -1379,6 +1543,9 @@ document.addEventListener('click', e => {
   if (cn) { const mo = cn.closest('.calmo'), nx = mo.parentElement.querySelector(`.calmo[data-m="${+mo.dataset.m + +cn.dataset.cal}"]`); if (nx) { mo.hidden = true; nx.hidden = false; } return; }
   if (pk && pk.dataset.pick === 'rrep') { const m = $('#remmode'); if (m) m.dataset.mode = pk.dataset.v; }
   if (pk && pk.dataset.pick === 'srep') { const m = $('#sesmode'); if (m) m.dataset.mode = pk.dataset.v; }
+  if (pk && pk.dataset.pick === 'mvtype') { const m = $('#mvmode'); if (m) m.dataset.type = pk.dataset.v; }
+  if (pk && pk.dataset.pick === 'mvst') { const m = $('#mvmode'); if (m) m.dataset.st = pk.dataset.v; }
+  if (pk && pk.dataset.pick === 'mvrate') { const was = pk.classList.contains('on'), v = was ? 0 : +pk.dataset.v; $$('[data-pick="mvrate"]', pk.parentElement).forEach(b => { b.classList.toggle('on', +b.dataset.v === v); b.classList.toggle('lit', +b.dataset.v <= v); }); return; }
   if (pk) { if (pk.dataset.multi === '0') $$(`[data-pick="${pk.dataset.pick}"]`, pk.parentElement).forEach(b => b.classList.toggle('on', b === pk)); else pk.classList.toggle('on'); return; }
   const el = e.target.closest('[data-act]'); if (!el) return;
   const f = ACT[el.dataset.act]; if (!f) return;
@@ -1388,7 +1555,7 @@ document.addEventListener('click', e => {
 document.addEventListener('input', e => { const el = e.target.closest('[data-on]'); if (el && el.type !== 'file' && ON[el.dataset.on]) ON[el.dataset.on](el); });
 document.addEventListener('change', e => { const el = e.target.closest('[data-on]'); if (el && el.type === 'file' && ON[el.dataset.on]) ON[el.dataset.on](el); });
 
-const VIEWS = { today: vToday, prayers: vPrayers, study: vStudy, langs: vLangs, fitness: vFitness, more: vMore, quran: vQuran, summary: vSummary, dates: vDates, zakat: vZakat, fasts: vFasts, nazr: vNazr, notes: vNotes, tasks: vTasks, reminders: vReminders, faith: vFaith, search: vSearch, reports: vReports, notifs: vNotifs, rel: vRel, person: vPerson, lang: vLang, azkar: vAzkar, azkarEdit: vAzkarEdit, duaEdit: vDuaEdit, settings: vSettings, importTimes: vImport };
+const VIEWS = { today: vToday, prayers: vPrayers, study: vStudy, langs: vLangs, fitness: vFitness, more: vMore, quran: vQuran, summary: vSummary, dates: vDates, zakat: vZakat, fasts: vFasts, nazr: vNazr, notes: vNotes, movies: vMovies, tasks: vTasks, reminders: vReminders, faith: vFaith, search: vSearch, reports: vReports, notifs: vNotifs, rel: vRel, person: vPerson, lang: vLang, azkar: vAzkar, azkarEdit: vAzkarEdit, duaEdit: vDuaEdit, settings: vSettings, importTimes: vImport };
 
 /* ================= REMINDERS ================= */
 // Rise works out the reminders for the next 7 days and stores them; a small service on Supabase sends them on time.
