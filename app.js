@@ -10,7 +10,7 @@ const CFG = {
   key: 'sb_publishable_TKOn0esFhNFyVP_V-IRzng_9jLX0nuC',
   vapid: 'BNUbiXDUvBrCQ9jNINz3HB-l6SWbhPnO6JKPRXx0rdt_162OHddmY5YdWBjgbwhgrMbxLo58N2fykMe9_1c0r4A'
 };
-const APP_VERSION = '23';
+const APP_VERSION = '24';
 const sb = createClient(CFG.url, CFG.key, { auth: { persistSession: true, autoRefreshToken: true } });
 
 /* ---------------- small helpers ---------------- */
@@ -1211,8 +1211,10 @@ const SHEETS = {
     ${saveBtns('saveExam', id || '', id ? 'delItemAct' : '')}`);
   },
   sheetExamImport() {
-    const sample = ['Economics of Money & Banking | 2026-12-05 | 08:00 | Final', 'Population Economics | 2026-12-08 | 08:00 | Final', 'Islamic Economics | 2026-12-10 | 13:00 | Final', 'Economics of Public Finance | 2026-12-12 | 10:30 | Final', 'Intr. to Islamic Jurisprudence | 2026-12-13 | 13:00 | Final'].join('\n');
-    openSheet(`<h2>Import exams</h2><p class="small muted" style="margin:0 2px 8px">One exam per line: Subject | Date (year-month-day) | Time (24h) | Type. Exams already in Rise are skipped.</p>${fld('Exams', `<textarea name="lines" rows="9" style="min-height:190px">${esc(sample)}</textarea>`)}<div class="actions"><button class="btn" data-act="saveExamImport">Import</button></div>`);
+    const sample = ['Economics of Money & Banking | 2026-12-05 | 08:00 | Final', 'Population Economics | 2026-12-08 | 08:00 | Final', 'Islamic Economics | 2026-12-10 | 13:00 | Final', 'Economics of Public Finance | 2026-12-12 | 10:30 | Final', 'Intr. to Islamic Jurisprudence | 2026-12-13 | 13:00 | Final'];
+    const have = new Set(items('exam').map(e => (e.data.subject || '').toLowerCase() + '|' + e.data.date));
+    const todo = sample.filter(l => { const [s, d] = l.split('|').map(x => x.trim()); return !have.has(s.toLowerCase() + '|' + d); }).join('\n');
+    openSheet(`<h2>Import exams</h2><p class="small muted" style="margin:0 2px 8px">One exam per line: Subject | Date (year-month-day) | Time (24h) | Type. Exams already in Rise are skipped.</p>${fld('Exams', `<textarea name="lines" rows="9" style="min-height:190px" placeholder="Example: Subject | 2027-01-15 | 09:00 | Midterm">${esc(todo)}</textarea>`)}<div class="actions"><button class="btn" data-act="saveExamImport">Import</button></div>`);
   },
   saveExamImport() {
     const have = new Set(items('exam').map(e => (e.data.subject || '').toLowerCase() + '|' + e.data.date));
