@@ -10,7 +10,7 @@ const CFG = {
   key: 'sb_publishable_TKOn0esFhNFyVP_V-IRzng_9jLX0nuC',
   vapid: 'BNUbiXDUvBrCQ9jNINz3HB-l6SWbhPnO6JKPRXx0rdt_162OHddmY5YdWBjgbwhgrMbxLo58N2fykMe9_1c0r4A'
 };
-const APP_VERSION = '22';
+const APP_VERSION = '23';
 const sb = createClient(CFG.url, CFG.key, { auth: { persistSession: true, autoRefreshToken: true } });
 
 /* ---------------- small helpers ---------------- */
@@ -508,6 +508,7 @@ function vStudy() {
   <div class="h2">Exams</div><div class="list">${up.length ? up.map(e => { const n = diffDays(t, e.data.date); return `<button class="row" data-act="sheetExam" data-arg="${e.id}">${icon('cap', 'c5')}<span class="t"><b>${esc(e.data.subject)} · ${esc(e.data.type)}</b><span>${fmtDate(e.data.date)}${e.data.time ? ' · ' + fmt12(e.data.time) : ''}${e.data.chapters ? ' · ' + esc(e.data.chapters) : ''}</span></span><span class="tag ${tagFor(n)}">${countdownText(n)}</span></button>`; }).join('') : '<div class="empty">No upcoming exams</div>'}</div>
   ${past.length ? `<button class="link mt" style="margin-left:6px" data-act="togglePast" data-arg="exam">${S.showPast.exam ? 'Hide' : 'Show'} past exams (${past.length})</button>${S.showPast.exam ? `<div class="list">${past.reverse().map(e => `<button class="row" data-act="sheetExam" data-arg="${e.id}"><span class="t"><b>${esc(e.data.subject)} · ${esc(e.data.type)}</b><span>${fmtDateY(e.data.date)}</span></span></button>`).join('')}</div>` : ''}` : ''}
   <button class="btn sec2 add" data-act="sheetExam">${I.plus.replace('<svg', '<svg width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"')} Add exam</button>
+  <button class="link mt" style="margin-left:6px" data-act="sheetExamImport">Import several exams at once</button>
 
   <div class="h2">Assignments</div><div class="list">${aOpen.length ? aOpen.map(a => { const n = diffDays(t, a.data.due); return `<div class="row"><button class="ck" data-act="submitAsg" data-arg="${a.id}">${I.check}</button><button class="t" style="text-align:left" data-act="sheetAsg" data-arg="${a.id}"><b>${esc(a.data.title)}</b><span>${a.data.subject ? esc(a.data.subject) + ' · ' : ''}Due ${fmtDate(a.data.due)}${a.data.time ? ' · ' + fmt12(a.data.time) : ''}</span></button><span class="tag ${tagFor(n)}">${countdownText(n)}</span></div>`; }).join('') : '<div class="empty">No open assignments</div>'}</div>
   ${aOther.length ? `<button class="link mt" style="margin-left:6px" data-act="togglePast" data-arg="asg">${S.showPast.asg ? 'Hide' : 'Show'} submitted and past (${aOther.length})</button>${S.showPast.asg ? `<div class="list">${aOther.reverse().map(a => `<div class="row"><button class="ck ${a.data.submitted ? 'on' : ''}" data-act="submitAsg" data-arg="${a.id}">${I.check}</button><button class="t" style="text-align:left" data-act="sheetAsg" data-arg="${a.id}"><b>${esc(a.data.title)}</b><span>${a.data.submitted ? 'Submitted' : 'Not submitted'} · ${fmtDateY(a.data.due)}</span></button></div>`).join('')}</div>` : ''}` : ''}
@@ -1208,6 +1209,27 @@ const SHEETS = {
     openSheet(`<h2>${e ? 'Edit exam' : 'Add exam'}</h2>${fld('Subject', inp('subject', e?.data.subject || ''))}${fld('Type', picks('type', [['Quiz', 'Quiz'], ['Midterm', 'Midterm'], ['Final', 'Final']], [e?.data.type || 'Quiz'], false))}
     <div class="two">${fld('Date', inp('date', e?.data.date || '', 'date'))}${fld('Time', inp('time', e?.data.time || '', 'time'))}</div>${fld('Chapters included', inp('chapters', e?.data.chapters || '', 'text', 'placeholder="e.g. Ch. 1–5"'))}
     ${saveBtns('saveExam', id || '', id ? 'delItemAct' : '')}`);
+  },
+  sheetExamImport() {
+    const sample = ['Economics of Money & Banking | 2026-12-05 | 08:00 | Final', 'Population Economics | 2026-12-08 | 08:00 | Final', 'Islamic Economics | 2026-12-10 | 13:00 | Final', 'Economics of Public Finance | 2026-12-12 | 10:30 | Final', 'Intr. to Islamic Jurisprudence | 2026-12-13 | 13:00 | Final'].join('\n');
+    openSheet(`<h2>Import exams</h2><p class="small muted" style="margin:0 2px 8px">One exam per line: Subject | Date (year-month-day) | Time (24h) | Type. Exams already in Rise are skipped.</p>${fld('Exams', `<textarea name="lines" rows="9" style="min-height:190px">${esc(sample)}</textarea>`)}<div class="actions"><button class="btn" data-act="saveExamImport">Import</button></div>`);
+  },
+  saveExamImport() {
+    const have = new Set(items('exam').map(e => (e.data.subject || '').toLowerCase() + '|' + e.data.date));
+    let added = 0, skipped = 0, bad = 0;
+    for (const line of val('lines').split('\n')) {
+      if (!line.trim()) continue;
+      const [subject = '', date = '', time = '', type = ''] = line.split('|').map(s => s.trim());
+      const t = ['Quiz', 'Midterm', 'Final'].find(x => x.toLowerCase() === type.toLowerCase()) || 'Final';
+      if (!subject || !/^\d{4}-\d{2}-\d{2}$/.test(date) || (time && !/^\d{1,2}:\d{2}$/.test(time))) { bad++; continue; }
+      const key = subject.toLowerCase() + '|' + date;
+      if (have.has(key)) { skipped++; continue; }
+      have.add(key);
+      addItem('exam', { subject, type: t, date, time: time ? time.padStart(5, '0') : '', chapters: '' });
+      added++;
+    }
+    if (bad) return toast(`${bad} line(s) not understood. Check the date and time format`);
+    done(`${added} exam${added === 1 ? '' : 's'} added${skipped ? ` · ${skipped} already there` : ''}`);
   },
   sheetAsg(id) {
     const a = id ? item(id) : null;
