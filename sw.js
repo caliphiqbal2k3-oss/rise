@@ -1,6 +1,6 @@
 // Rise service worker: keeps a full copy of the app on the phone so it opens and works with no internet,
 // and shows push notifications
-const CACHE = 'rise-v25';      // the app itself (changes with every version)
+const CACHE = 'rise-v26';      // the app itself (changes with every version)
 const EXT = 'rise-ext';        // Supabase library + fonts (kept across versions)
 const KEEP = [CACHE, EXT, 'rise-shots', 'rise-audio'];
 const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'praycalc.js', 'morphdom.js', 'azkar-data.js', 'audio.js', 'manifest.webmanifest'];
