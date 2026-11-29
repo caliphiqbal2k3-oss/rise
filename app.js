@@ -1,5 +1,4 @@
 // Rise — personal app for prayers, Quran, study, languages, fitness and daily habits
-import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
 import { calcTimes } from './praycalc.js';
 import morphdom from './morphdom.js';
 import { AZKAR, DUAS, AZKAR_QUOTE } from './azkar-data.js';
@@ -10,8 +9,28 @@ const CFG = {
   key: 'sb_publishable_TKOn0esFhNFyVP_V-IRzng_9jLX0nuC',
   vapid: 'BNUbiXDUvBrCQ9jNINz3HB-l6SWbhPnO6JKPRXx0rdt_162OHddmY5YdWBjgbwhgrMbxLo58N2fykMe9_1c0r4A'
 };
-const APP_VERSION = '24';
-const sb = createClient(CFG.url, CFG.key, { auth: { persistSession: true, autoRefreshToken: true } });
+const APP_VERSION = '25';
+const SB_LIB = 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
+const AUTH_KEY = 'sb-' + new URL(CFG.url).hostname.split('.')[0] + '-auth-token';
+// Every request to Supabase gives up after a while, so a weak signal can never freeze syncing
+function timedFetch(input, init = {}) {
+  const u = typeof input === 'string' ? input : input.url, ms = /\/storage\/v1\//.test(u) ? 90000 : 20000;
+  const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), ms);
+  if (init.signal) init.signal.addEventListener('abort', () => ctl.abort());
+  return fetch(input, { ...init, signal: ctl.signal }).finally(() => clearTimeout(t));
+}
+// The Supabase library is loaded when needed; if it can't be loaded (offline), Rise still opens from what is saved
+let sb = null, sbLoading = null;
+function ensureSb() {
+  if (sb) return Promise.resolve(true);
+  if (!sbLoading) sbLoading = import(SB_LIB).then(m => {
+    sb = m.createClient(CFG.url, CFG.key, { auth: { persistSession: true, autoRefreshToken: true }, global: { fetch: timedFetch } });
+    wireAuth(); return true;
+  }).catch(e => { console.warn('supabase lib', e); sbLoading = null; return false; });
+  return sbLoading;
+}
+async function hasSession() { try { const { data } = await sb.auth.getSession(); return !!data.session; } catch { return false; } }
+const withTimeout = (p, ms, v) => Promise.race([p, new Promise(r => setTimeout(() => r(v), ms))]);
 
 /* ---------------- small helpers ---------------- */
 const $ = (s, el = document) => el.querySelector(s);
@@ -116,39 +135,138 @@ const DEF = {
 const S = { user: null, settings: structuredClone(DEF), days: {}, items: [], times: {}, view: 'today', back: null, prayerDate: null, calMonth: null, histTab: 'week', showPast: {}, online: navigator.onLine };
 const cacheKey = () => 'rise-cache-' + (S.user?.id || '');
 const queueKey = () => 'rise-queue-' + (S.user?.id || '');
-function saveCache() { try { localStorage.setItem(cacheKey(), JSON.stringify({ settings: S.settings, days: S.days, items: S.items, times: S.times })); } catch { } }
-function loadCache() { try { const c = JSON.parse(localStorage.getItem(cacheKey()) || 'null'); if (c) { S.settings = mergeDef(c.settings); S.days = c.days || {}; S.items = c.items || []; S.times = c.times || {}; return true; } } catch { } return false; }
-function mergeDef(s) { const o = { ...structuredClone(DEF), ...(s || {}) }; o.iqamah = { ...DEF.iqamah, ...(s?.iqamah || {}) }; o.reminders = { ...DEF.reminders, ...(s?.reminders || {}) }; o.gymTimes = { ...(s?.gymTimes || DEF.gymTimes) }; return o; }
+const failedKey = () => 'rise-failed-' + (S.user?.id || '');
 
-/* ---------------- sync queue (works offline) ---------------- */
-let queue = [];
+/* ---------------- saved copy on the phone (IndexedDB: much more room than localStorage) ---------------- */
+let _idb = null;
+function idb() {
+  if (_idb) return _idb;
+  _idb = new Promise((res, rej) => { const r = indexedDB.open('rise', 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); })
+    .catch(e => { _idb = null; throw e; });
+  return _idb;
+}
+async function idbGet(k) { const db = await idb(); return new Promise((res, rej) => { const q = db.transaction('kv').objectStore('kv').get(k); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); }); }
+async function idbSet(k, v) { const db = await idb(); return new Promise((res, rej) => { const tx = db.transaction('kv', 'readwrite'); tx.objectStore('kv').put(v, k); tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); }); }
+async function idbDel(k) { try { const db = await idb(); await new Promise(res => { const tx = db.transaction('kv', 'readwrite'); tx.objectStore('kv').delete(k); tx.oncomplete = tx.onerror = () => res(); }); } catch { } }
+let _cacheT = null;
+function saveCache() { clearTimeout(_cacheT); _cacheT = setTimeout(writeCache, 250); }
+async function writeCache() {
+  if (!S.user) return;
+  const snap = JSON.parse(JSON.stringify({ settings: S.settings, days: S.days, items: S.items, times: S.times, savedAt: Date.now() }));
+  try { await idbSet(cacheKey(), snap); try { localStorage.removeItem(cacheKey()); } catch { } }
+  catch (e) { try { localStorage.setItem(cacheKey(), JSON.stringify(snap)); } catch { } }
+}
+async function loadCache() {
+  let c = null;
+  try { c = await idbGet(cacheKey()); } catch { }
+  if (!c) try { c = JSON.parse(localStorage.getItem(cacheKey()) || 'null'); } catch { }
+  if (!c) return false;
+  S.settings = mergeDef(c.settings); S.days = c.days || {}; S.items = c.items || []; S.times = c.times || {};
+  applyPending(queue); // changes made after the copy was saved
+  return true;
+}
+function mergeDef(s) { const o = { ...structuredClone(DEF), ...(s || {}) }; o.iqamah = { ...DEF.iqamah, ...(s?.iqamah || {}) }; o.reminders = { ...DEF.reminders, ...(s?.reminders || {}) }; o.gymTimes = { ...(s?.gymTimes || DEF.gymTimes) }; return o; }
+// put changes that have not reached Supabase yet on top of the data on screen
+function applyPending(ops) {
+  for (const op of ops) {
+    if (op.table === 'days' && op.type === 'upsert') S.days[op.row.day] = op.row.data;
+    else if (op.table === 'settings' && op.type === 'upsert') S.settings = mergeDef(op.row.data);
+    else if (op.table === 'items' && op.type === 'upsert') { const r = op.row, it = { id: r.id, kind: r.kind, data: r.data, created_at: r.created_at }, i = S.items.findIndex(x => x.id === r.id); if (i >= 0) S.items[i] = it; else S.items.push(it); }
+    else if (op.table === 'items' && op.type === 'delete') S.items = S.items.filter(i => i.id !== op.match.id);
+    else if (op.table === 'prayer_times' && op.type === 'upsert') for (const r of [].concat(op.row)) S.times[r.day] = { fajr: r.fajr, sunrise: r.sunrise, dhuhr: r.dhuhr, asr: r.asr, maghrib: r.maghrib, isha: r.isha };
+  }
+}
+
+/* ---------------- sync queue: every change is kept on the phone until Supabase confirms it ---------------- */
+let queue = [], recentSent = [];
 function loadQueue() { try { queue = JSON.parse(localStorage.getItem(queueKey()) || '[]'); } catch { queue = []; } }
-function saveQueue() { try { localStorage.setItem(queueKey(), JSON.stringify(queue)); } catch { } }
+function saveQueue() {
+  const txt = JSON.stringify(queue);
+  try { localStorage.setItem(queueKey(), txt); }
+  catch { // phone storage full: drop the old-style copy of the data (it lives in IndexedDB now) and try again
+    try { for (const k of Object.keys(localStorage)) if (k.startsWith('rise-cache-')) localStorage.removeItem(k); localStorage.setItem(queueKey(), txt); }
+    catch { idbSet(queueKey(), queue).catch(() => { }); }
+  }
+}
+function keepFailed(op, err) { // Supabase refused this change for good: keep it on the phone instead of throwing it away
+  try { const f = JSON.parse(localStorage.getItem(failedKey()) || '[]'); f.push({ op, err: err?.message || String(err), at: new Date().toISOString() }); localStorage.setItem(failedKey(), JSON.stringify(f.slice(-200))); } catch { }
+}
 function enqueue(op) {
   // collapse repeated writes to the same row
   if (op.type === 'upsert') { const k = op.table + ':' + op.key; queue = queue.filter(q => q === inflight || !(q.type === 'upsert' && q.table + ':' + q.key === k)); }
+  op.t = Date.now();
   queue.push(op); saveQueue(); saveCache(); flushSoon(); scheduleReminderSync();
 }
-let flushTimer = null, flushing = false, inflight = null;
-function flushSoon() { clearTimeout(flushTimer); flushTimer = setTimeout(flush, 600); }
-async function flush() {
-  if (flushing || !queue.length || !navigator.onLine) return;
-  flushing = true;
-  try {
+let flushTimer = null, flushing = null, inflight = null, retryTimer = null, retryWait = 5000;
+function flushSoon(ms = 600) { clearTimeout(flushTimer); flushTimer = setTimeout(flush, ms); }
+function retryLater() { clearTimeout(retryTimer); retryTimer = setTimeout(() => { if (S.online) flush(); else checkNet(); }, retryWait); retryWait = Math.min(retryWait * 2, 60000); }
+const isNetErr = r => !r || r.status === 0 || /fetch|network|load failed|abort|timed? ?out|offline/i.test(r.error?.message || '');
+const isAuthErr = r => r.status === 401 || r.status === 403 || ['PGRST301', 'PGRST302', 'PGRST303', '42501'].includes(r.error?.code) || /jwt/i.test(r.error?.message || '');
+const isLaterErr = r => r.status >= 500 || r.status === 408 || r.status === 429;
+function flush() {
+  if (flushing) return flushing;
+  if (!queue.length || !S.user || navigator.onLine === false) return Promise.resolve();
+  flushing = (async () => {
+    if (!(await ensureSb())) { setNet(false); return; }
+    if (!(await hasSession())) { retryLater(); return; }
     while (queue.length) {
       const op = queue[0]; inflight = op;
       let res;
-      if (op.type === 'upsert') res = await sb.from(op.table).upsert(op.row, op.onConflict ? { onConflict: op.onConflict } : undefined);
-      else if (op.type === 'delete') { let q = sb.from(op.table).delete(); for (const [k, v] of Object.entries(op.match)) q = q.eq(k, v); res = await q; }
-      if (res.error) { console.warn('sync', res.error); if (res.error.code === 'PGRST301' || /JWT/.test(res.error.message)) { inflight = null; break; } }
-      queue = queue.filter(q => q !== op); inflight = null;
+      try {
+        if (op.type === 'upsert') res = await sb.from(op.table).upsert(op.row, op.onConflict ? { onConflict: op.onConflict } : undefined);
+        else if (op.type === 'delete') { let q = sb.from(op.table).delete(); for (const [k, v] of Object.entries(op.match)) q = q.eq(k, v); res = await q; }
+        else res = { error: null };
+      } catch (e) { res = { error: { message: String(e?.message || e) }, status: 0 }; }
+      inflight = null;
+      if (res.error) {
+        console.warn('sync', res.error);
+        if (isNetErr(res)) { setNet(false); break; }               // no internet: keep it, try again when back
+        if (isAuthErr(res) || isLaterErr(res)) { retryLater(); break; } // sign-in needs refreshing or Supabase is busy: keep it
+        keepFailed(op, res.error);                                   // refused for good: set aside, not lost
+      } else { setNet(true); recentSent.push({ op, t: Date.now() }); }
+      queue = queue.filter(q => q !== op);
       saveQueue();
     }
-  } catch (e) { console.warn('flush failed', e); inflight = null; }
-  flushing = false;
+    if (!queue.length) retryWait = 5000;
+    const cutoff = Date.now() - 120000; recentSent = recentSent.filter(r => r.t > cutoff);
+  })().finally(() => { flushing = null; inflight = null; });
+  return flushing;
 }
-window.addEventListener('online', () => { S.online = true; flush(); render(); });
-window.addEventListener('offline', () => { S.online = false; render(); });
+
+/* ---------------- online / offline (checks Supabase itself, because iPhones often say "online" when they aren't) ---------------- */
+let netTimer = null, checking = null;
+function setNet(ok) {
+  const was = S.online;
+  S.online = ok && navigator.onLine !== false;
+  clearTimeout(netTimer);
+  if (!S.online) { S.wasOffline = true; netTimer = setTimeout(checkNet, 15000); }
+  if (was !== S.online) { render(); if (S.online) backOnline(); }
+}
+function checkNet() {
+  if (checking) return checking;
+  if (navigator.onLine === false) { setNet(false); return Promise.resolve(false); }
+  checking = withTimeout(fetch(CFG.url + '/auth/v1/health', { headers: { apikey: CFG.key }, cache: 'no-store' }).then(() => true).catch(() => false), 8000, false)
+    .then(ok => { setNet(ok); return ok; }).finally(() => { checking = null; });
+  return checking;
+}
+let reviving = null;
+function backOnline() { // runs by itself when the connection returns: send saved changes, then fetch the newest data
+  if (reviving || !S.user) return reviving;
+  reviving = (async () => {
+    if (!(await ensureSb())) return;
+    try { navigator.serviceWorker?.controller?.postMessage('cache-ext'); } catch { }
+    const hadQueue = queue.length;
+    await flush();
+    if (!S.online) return;
+    try { await loadAll(); S.loaded = true; seedAzkar(); migrateDuaOrder(); } catch (e) { console.warn('refresh', e); }
+    if (!$('#sheet-root').innerHTML) render();
+    startRealtime(); scheduleReminderSync();
+    if (S.wasOffline) { S.wasOffline = false; toast(hadQueue ? 'Back online · your changes are saved' : 'Back online · up to date'); }
+  })().finally(() => { reviving = null; });
+  return reviving;
+}
+window.addEventListener('online', () => checkNet());
+window.addEventListener('offline', () => setNet(false));
 
 /* ---------------- data operations ---------------- */
 function saveSettings() { enqueue({ type: 'upsert', table: 'settings', key: 'me', row: { user_id: S.user.id, data: S.settings, updated_at: new Date().toISOString() } }); }
@@ -166,22 +284,25 @@ function delItem(id) { S.items = S.items.filter(i => i.id !== id); enqueue({ typ
 
 let loadOlderDays = async () => { };
 async function loadAll() {
+  if (!(await ensureSb())) throw new Error('offline');
+  if (!(await hasSession())) throw new Error('sign-in not refreshed yet'); // never replace saved data with an empty answer
+  const started = Date.now();
   const all = async (table, sel = '*') => { let out = [], from = 0; for (; ;) { const { data, error } = await sb.from(table).select(sel).range(from, from + 999); if (error) throw error; out = out.concat(data); if (data.length < 1000) break; from += 1000; } return out; };
   const cut = addDays(calToday(), -120); S.daysCut = cut; S.allDays = false;
   const allF = async (table, f) => { let out = [], from = 0; for (; ;) { const { data, error } = await f(sb.from(table).select('*')).range(from, from + 999); if (error) throw error; out = out.concat(data); if (data.length < 1000) break; from += 1000; } return out; };
-  const [st, ds, its, tms] = await Promise.all([all('settings'), allF('days', q => q.gte('day', cut)), all('items'), all('prayer_times')]);
+  let st, ds, its, tms;
+  try { [st, ds, its, tms] = await Promise.all([all('settings'), allF('days', q => q.gte('day', cut)), all('items'), all('prayer_times')]); }
+  catch (e) { if (isNetErr({ error: e })) setNet(false); throw e; }
+  setNet(true);
   S.settings = mergeDef(st[0]?.data);
   const days = {}; for (const [k, v] of Object.entries(S.days)) if (k < cut) days[k] = v; for (const r of ds) days[r.day] = r.data; S.days = days;
   loadOlderDays = async () => { try { const old = await allF('days', q => q.lt('day', cut)); for (const r of old) if (!queue.some(o => o.table === 'days' && o.key === r.day)) S.days[r.day] = r.data; S.allDays = true; saveCache(); render(); } catch (e) { console.warn('older days', e); } };
   setTimeout(() => loadOlderDays(), 1500);
-  // keep local edits that have not reached the server yet
-  for (const op of queue) { if (op.table === 'days' && op.type === 'upsert') S.days[op.row.day] = op.row.data; if (op.table === 'settings') S.settings = mergeDef(op.row.data); }
-  const pendingItems = queue.filter(q => q.table === 'items' && q.type === 'upsert').map(q => q.row);
-  const pendingDel = new Set(queue.filter(q => q.table === 'items' && q.type === 'delete').map(q => q.match.id));
-  const map = new Map(its.map(r => [r.id, { id: r.id, kind: r.kind, data: r.data, created_at: r.created_at }]));
-  for (const r of pendingItems) map.set(r.id, { id: r.id, kind: r.kind, data: r.data, created_at: r.created_at });
-  S.items = [...map.values()].filter(i => !pendingDel.has(i.id)).sort((a, b) => a.created_at < b.created_at ? -1 : 1);
+  S.items = its.map(r => ({ id: r.id, kind: r.kind, data: r.data, created_at: r.created_at }));
   const times = {}; for (const r of tms) times[r.day] = { fajr: r.fajr, sunrise: r.sunrise, dhuhr: r.dhuhr, asr: r.asr, maghrib: r.maghrib, isha: r.isha }; S.times = times;
+  // keep local edits that have not reached the server yet (and ones sent while this was loading)
+  applyPending([...recentSent.filter(r => r.t >= started - 2000).map(r => r.op), ...queue]);
+  S.items.sort((a, b) => a.created_at < b.created_at ? -1 : 1);
   if (!st.length) firstRun();
   saveCache();
 }
@@ -373,7 +494,7 @@ function render() {
   if (!S.user) return;
   applyTheme();
   const v = VIEWS[S.view] || VIEWS.today;
-  const html = (S.online ? '' : '<div class="offline">Offline · changes will sync later</div>') + v() + nav();
+  const html = (S.online ? '' : `<div class="offline">Offline · ${queue.length ? plural(queue.length, 'change') + ' saved on this phone' : 'showing your saved data'}</div>`) + v() + nav();
   const viewChanged = S._lastView !== S.view; S._lastView = S.view;
   const app = $('#app'), next = document.createElement('div'); next.id = 'app'; next.innerHTML = html;
   if (!app.firstElementChild || app.querySelector('.boot') || app.querySelector('.auth')) app.innerHTML = html;
@@ -676,8 +797,9 @@ function vReminders() {
   ${rest.length ? `<div class="h2">Done and past</div><div class="list">${rest.slice(0, 30).map(row).join('')}</div>` : ''}</div></div>`;
 }
 /* ---------- Azkar ---------- */
-const zikrs = () => items('zikr').sort((a, b) => a.data.order - b.data.order);
-const duasList = () => items('dua').sort((a, b) => a.data.order - b.data.order);
+// the azkar and du'as are built into the app (azkar-data.js); they show even before your list has ever been loaded
+const zikrs = () => { const L = items('zikr'); if (!L.length && !S.settings.azkarSeeded) return AZKAR.map((z, i) => ({ id: 'az-' + i, kind: 'zikr', data: { ...z, order: i + 1 } })); return L.sort((a, b) => a.data.order - b.data.order); };
+const duasList = () => { const L = items('dua'); if (!L.length && !S.settings.azkarSeeded) return DUAS.map((d, i) => ({ id: 'du-' + i, kind: 'dua', data: { ...d, order: i + 1 } })); return L.sort((a, b) => a.data.order - b.data.order); };
 function zikrProgress(date, part) { const c = ((day(date).azkar || {})[part] || {}); const L = zikrs(); return `${L.filter(z => (c[z.id] || 0) >= z.data.count).length} of ${L.length}`; }
 function vAzkar() {
   const tab = S.azTab || (new Date() >= adhan(today(), 'maghrib') ? 'masa' : 'sabah');
@@ -1033,7 +1155,7 @@ async function mvApplyShot(data, oldPath, act) { // uploads a newly chosen scree
     const btn = $(`#sheet-root [data-act="${act}"]`); if (btn) { btn.disabled = true; btn.textContent = 'Uploading…'; }
     const path = `${S.user.id}/${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}.jpg`;
     const { error } = await sb.storage.from('rise-movies').upload(path, MVS.blob, { contentType: 'image/jpeg', upsert: false });
-    if (error) { if (btn) { btn.disabled = false; btn.textContent = 'Save'; } console.warn(error); toast(/bucket|not found/i.test(error.message || '') ? 'Screenshots need one setup step first (rise-movies.sql)' : navigator.onLine ? "Couldn't upload the screenshot" : "You're offline · screenshots can be added when you're online"); return false; }
+    if (error) { if (btn) { btn.disabled = false; btn.textContent = 'Save'; } console.warn(error); toast(/bucket|not found/i.test(error.message || '') ? 'Screenshots need one setup step first (rise-movies.sql)' : S.online ? "Couldn't upload the screenshot" : "You're offline · screenshots can be added when you're online"); return false; }
     try { const c = await caches.open('rise-shots'); await c.put('https://rise.local/shots/' + path, new Response(MVS.blob, { headers: { 'content-type': 'image/jpeg' } })); } catch { }
     SHOT[path] = MVS.url; data.shot = path;
   }
@@ -1123,7 +1245,7 @@ const MV_ACT = {
     if (path) setTimeout(() => { if (!item(id)) sb.storage.from('rise-movies').remove([path]).catch(() => { }); }, 9000);
   },
   mvShotDel() { MVS = { removed: true }; mvRefreshShot(); },
-  mvView(path) { shotUrl(path).then(openViewer).catch(() => toast(navigator.onLine ? "Couldn't load the screenshot" : 'Connect to the internet once to see this screenshot')); },
+  mvView(path) { shotUrl(path).then(openViewer).catch(() => toast(S.online ? "Couldn't load the screenshot" : 'Connect to the internet once to see this screenshot')); },
   mvViewNew() { if (MVS?.url) openViewer(MVS.url); },
   mvTab(k) { S.mvTab = k; render(); },
   mvType(k) { S.mvType = k; render(); },
@@ -1417,7 +1539,7 @@ const ACT = {
   goAzkar(t) { S.azTab = t; ACT.go('azkar'); },
   azTab(t) { S.azTab = t; render(); window.scrollTo(0, 0); if (t === 'duas') prefetchDuas(); },
   zikrTap(id) {
-    const tab = S.azTab, z = item(id), t = today();
+    const tab = S.azTab, z = zikrs().find(q => q.id === id), t = today(); if (!z) return;
     setDay(t, x => { x.azkar = x.azkar || {}; const c = x.azkar[tab] = x.azkar[tab] || {}; c[id] = (c[id] || 0) >= z.data.count ? 0 : (c[id] || 0) + 1;
       const all = zikrs().every(q => (c[q.id] || 0) >= q.data.count); x.azkar[tab + 'Done'] = all; });
     if (navigator.vibrate) navigator.vibrate(12);
@@ -1427,7 +1549,7 @@ const ACT = {
   azFinish(tab) { setDay(today(), x => { x.azkar = x.azkar || {}; const c = x.azkar[tab] = {}; for (const z of zikrs()) c[z.id] = z.data.count; x.azkar[tab + 'Done'] = true; }); render(); toast('تقبل الله'); },
   azReset(tab) { if (!confirm('Reset the counters for this list today?')) return; setDay(today(), x => { x.azkar = x.azkar || {}; x.azkar[tab] = {}; x.azkar[tab + 'Done'] = false; }); render(); },
   viewSheet() { openViewer('assets/duas/azkar-sheet.webp'); },
-  viewDua(id) { const d = item(id); if (d?.data.img) openViewer(imgSrc(d.data.img)); },
+  viewDua(id) { const d = duasList().find(q => q.id === id); if (d?.data.img) openViewer(imgSrc(d.data.img)); },
   mvZikr(arg) { const [id, dir] = arg.split('|'); swapOrder(zikrs(), id, +dir); render(); },
   mvDua(arg) { const [id, dir] = arg.split('|'); const y = window.scrollY; swapOrder(duasList(), id, +dir); render(); window.scrollTo(0, y); },
   delDua(id) { deleteWithUndo(id, "Du'a deleted"); render(); },
@@ -1469,7 +1591,7 @@ const ACT = {
   async playPhrase(id) {
     const x = item(id); if (!x?.data.audio) return; const setBtn = h => $$(`#pp-${id}`).forEach(b => b.innerHTML = h);
     try { setBtn('<span class="spin"></span>'); const url = await audioUrl(sb, x.data.audio); const on = playUrl(url, id, () => setBtn(PLAY)); setBtn(on ? STOP : PLAY); }
-    catch (e) { console.warn(e); setBtn(PLAY); toast(navigator.onLine ? "Couldn't load the voice note" : 'Connect to the internet once to download this voice note'); }
+    catch (e) { console.warn(e); setBtn(PLAY); toast(S.online ? "Couldn't load the voice note" : 'Connect to the internet once to download this voice note'); }
   },
   async savePhrase(arg) {
     const [id, lid] = arg.split('|'), text = $('#sheet-root [name=text]').value.trim(); if (!need(text, 'Write the phrase')) return;
@@ -1482,7 +1604,7 @@ const ACT = {
       const btn = $('#sheet-root [data-act="savePhrase"]'); if (btn) { btn.disabled = true; btn.textContent = 'Uploading…'; }
       const path = `${S.user.id}/${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}.${PH.ext || 'm4a'}`;
       const { error } = await sb.storage.from('rise-audio').upload(path, PH.blob, { contentType: PH.type, upsert: false });
-      if (error) { if (btn) { btn.disabled = false; btn.textContent = 'Save'; } console.warn(error); return toast(/bucket|not found/i.test(error.message || '') ? 'Voice notes need one setup step first (rise-audio.sql)' : navigator.onLine ? "Couldn't upload the voice note" : "You're offline · the voice note can be added when you're online"); }
+      if (error) { if (btn) { btn.disabled = false; btn.textContent = 'Save'; } console.warn(error); return toast(/bucket|not found/i.test(error.message || '') ? 'Voice notes need one setup step first (rise-audio.sql)' : S.online ? "Couldn't upload the voice note" : "You're offline · the voice note can be added when you're online"); }
       try { const c = await caches.open('rise-audio'); await c.put('https://rise.local/audio/' + path, new Response(PH.blob, { headers: { 'content-type': PH.type } })); } catch {}
       oldPath = data.audio || oldPath; data.audio = path; data.dur = PH.dur || 0; data.atype = PH.type;
     }
@@ -1544,7 +1666,15 @@ const ACT = {
     const blob = new Blob([JSON.stringify({ exported: new Date().toISOString(), settings: S.settings, days: S.days, items: S.items, prayer_times: S.times }, null, 1)], { type: 'application/json' });
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `rise-backup-${today()}.json`; document.body.appendChild(a); a.click(); a.remove();
   },
-  async signOut() { if (!confirm('Sign out of Rise on this phone?')) return; try { localStorage.removeItem(cacheKey()); localStorage.removeItem(queueKey()); } catch { } await sb.auth.signOut(); location.reload(); },
+  async signOut() {
+    if (queue.length && !confirm(`${plural(queue.length, 'change')} on this phone ${queue.length === 1 ? "hasn't" : "haven't"} reached Supabase yet (you're offline). Signing out now will delete ${queue.length === 1 ? 'it' : 'them'}. Sign out anyway?`)) return;
+    if (!queue.length && !confirm('Sign out of Rise on this phone?')) return;
+    try { localStorage.removeItem(cacheKey()); localStorage.removeItem(queueKey()); localStorage.removeItem(failedKey()); } catch { }
+    await idbDel(cacheKey()); forgetUser();
+    if (await ensureSb()) { const r = await withTimeout(sb.auth.signOut({ scope: S.online ? 'global' : 'local' }), 8000, null); if (!r || r.error) await sb.auth.signOut({ scope: 'local' }).catch(() => { }); }
+    try { localStorage.removeItem(AUTH_KEY); } catch { }
+    location.reload();
+  },
   updateApp() { updateApp(true); },
   enablePush, testPush,
   authMode(m) { authMode = m; renderAuth(); },
@@ -1614,7 +1744,7 @@ function buildReminders(since) {
 let remTimer = null;
 function scheduleReminderSync() { clearTimeout(remTimer); remTimer = setTimeout(syncReminders, 4000); }
 async function syncReminders() {
-  if (!S.user || !navigator.onLine) return;
+  if (!S.user || !S.online || !sb) return;
   try {
     const list = buildReminders();
     const del = await sb.from('reminders').delete().eq('user_id', S.user.id).eq('sent', false);
@@ -1669,9 +1799,9 @@ async function updateApp(manual) {
   if (manual) toast('Checking for updates…');
   const v = await latestVersion();
   if (manual && v && v === APP_VERSION) return toast('You have the newest version');
-  if (!v && manual) return toast('Could not check. Are you online?');
+  if (!v) return toast(manual ? 'Could not check. Are you online?' : "You're offline · update when you're back online");
   try { const regs = await navigator.serviceWorker?.getRegistrations?.() || []; for (const r of regs) await r.update().catch(() => { }); } catch { }
-  try { for (const k of await caches.keys()) await caches.delete(k); } catch { }
+  try { for (const k of await caches.keys()) if (/^rise-v\d+$/.test(k)) await caches.delete(k); } catch { } // keep fonts, screenshots and voice notes
   location.reload();
 }
 async function checkForUpdate() {
@@ -1690,13 +1820,14 @@ function renderAuth(msg = '', err = '') {
   <div class="box"><h2 class="serif" style="font-size:24px">${authMode === 'in' ? 'Welcome back' : 'Create your account'}</h2>
   <label class="f"><span>Email</span><input id="au-email" type="email" autocomplete="username" inputmode="email"></label>
   <label class="f"><span>Password</span><input id="au-pass" type="password" autocomplete="${authMode === 'in' ? 'current-password' : 'new-password'}" placeholder="${authMode === 'in' ? '' : 'At least 8 characters'}"></label>
-  ${err ? `<p class="err">${esc(err)}</p>` : ''}${msg ? `<p class="small mt" style="color:var(--green)">${esc(msg)}</p>` : ''}
+  ${!err && !S.online ? `<p class="small mt muted">You're offline. Signing in needs the internet once; after that Rise opens without it.</p>` : ''}${err ? `<p class="err">${esc(err)}</p>` : ''}${msg ? `<p class="small mt" style="color:var(--green)">${esc(msg)}</p>` : ''}
   <button class="btn full mt2" data-act="doAuth">${authMode === 'in' ? 'Sign in' : 'Create account'}</button>
   <button class="link mt" style="display:block;margin:14px auto 0" data-act="authMode" data-arg="${authMode === 'in' ? 'up' : 'in'}">${authMode === 'in' ? 'New here? Create an account' : 'Already have an account? Sign in'}</button></div></div>`;
 }
 async function doAuth() {
   const email = $('#au-email').value.trim(), password = $('#au-pass').value;
   if (!email || !password) return renderAuth('', 'Enter your email and password');
+  if (!(await ensureSb())) return renderAuth('', "You're offline. Connect to the internet once to sign in.");
   if (authMode === 'up') {
     if (password.length < 8) return renderAuth('', 'Use at least 8 characters for the password');
     const { data, error } = await sb.auth.signUp({ email, password, options: { emailRedirectTo: location.origin + location.pathname } });
@@ -1704,16 +1835,22 @@ async function doAuth() {
     if (!data.session) { authMode = 'in'; return renderAuth('Account created. Check your email and tap the confirmation link, then sign in here.'); }
   } else {
     const { error } = await sb.auth.signInWithPassword({ email, password });
-    if (error) return renderAuth('', error.message === 'Email not confirmed' ? 'Please confirm your email first (check your inbox).' : 'Wrong email or password');
+    if (error) return renderAuth('', error.message === 'Email not confirmed' ? 'Please confirm your email first (check your inbox).' : isNetErr({ error, status: error.status }) ? "You're offline. Connect to the internet once to sign in." : 'Wrong email or password');
   }
 }
 
 /* ================= START ================= */
 async function startFor(user) {
-  S.user = user; loadQueue();
+  if (S.user && S.user.id === user.id) return;
+  S.user = { id: user.id, email: user.email }; loadQueue();
+  try { localStorage.setItem('rise-last-user', JSON.stringify(S.user)); } catch { }
   const qs = new URLSearchParams(location.search), v = qs.get('v'); if (v && VIEWS[v]) S.view = v; if (qs.get('t')) S.azTab = qs.get('t');
-  if (loadCache()) render();
-  try { await loadAll(); seedAzkar(); migrateDuaOrder(); } catch (e) { console.warn('load', e); if (!S.items.length && !Object.keys(S.days).length) toast('Could not load your data. Check your connection.'); }
+  S.prayerDate = prayerDay();
+  const had = await loadCache();
+  if (had || !S.online) render(); // open straight away with what is saved on the phone
+  if (!S.online) { setNet(false); return; }
+  try { await loadAll(); S.loaded = true; seedAzkar(); migrateDuaOrder(); }
+  catch (e) { console.warn('load', e); if (!S.items.length && !Object.keys(S.days).length && S.online) toast('Could not load your data. Check your connection.'); }
   S.prayerDate = prayerDay(); render(); flush(); scheduleReminderSync(); startRealtime();
 }
 function migrateDuaOrder() {
@@ -1722,10 +1859,12 @@ function migrateDuaOrder() {
   for (const d of duasList()) updItem(d.id, { order: d.data.img && pos.has(d.data.img) ? pos.get(d.data.img) : extra++ });
   S.settings.duaOrderV = 2; saveSettings();
 }
-let rtTimer = null;
+let rtTimer = null, rtChan = null;
 function startRealtime() {
+  if (!sb || !S.user) return;
   try {
-    const f = `user_id=eq.${S.user.id}`, ch = sb.channel('rise-' + S.user.id);
+    if (rtChan) { sb.removeChannel(rtChan).catch?.(() => { }); rtChan = null; }
+    const f = `user_id=eq.${S.user.id}`, ch = sb.channel('rise-' + S.user.id); rtChan = ch;
     const pend = (t, k) => queue.some(o => o.table === t && (o.key === k || o.match?.id === k));
     const soon = () => { clearTimeout(rtTimer); rtTimer = setTimeout(() => { saveCache(); if (!$('#sheet-root').innerHTML) render(); }, 300); };
     ch.on('postgres_changes', { event: '*', schema: 'public', table: 'days', filter: f }, p => { const r = p.new; if (r?.day && !pend('days', r.day)) { S.days[r.day] = r.data; soon(); } })
@@ -1743,14 +1882,35 @@ function seedAzkar() {
   DUAS.forEach((d, i) => addItem('dua', { img: d.img, w: d.w, h: d.h, order: i + 1 }));
   S.settings.azkarSeeded = true; S.settings.duaOrderV = 2; saveSettings();
 }
-sb.auth.onAuthStateChange((ev, session) => {
-  if (session?.user && (!S.user || S.user.id !== session.user.id)) startFor(session.user);
-  if (ev === 'SIGNED_OUT') { S.user = null; renderAuth(); }
-});
+function wireAuth() {
+  sb.auth.onAuthStateChange((ev, session) => {
+    // run outside the sign-in lock
+    setTimeout(() => {
+      if (session?.user && (!S.user || S.user.id !== session.user.id)) startFor(session.user);
+      if ((ev === 'TOKEN_REFRESHED' || ev === 'SIGNED_IN') && S.user) { retryWait = 5000; if (!S.loaded && S.online) backOnline(); else flushSoon(100); }
+      if (ev === 'SIGNED_OUT') { forgetUser(); S.user = null; renderAuth(); }
+    }, 0);
+  });
+}
+function forgetUser() { try { localStorage.removeItem('rise-last-user'); } catch { } }
+// who was signed in on this phone (kept by Supabase on the phone, so it works with no internet)
+function savedUser() {
+  try { const t = JSON.parse(localStorage.getItem(AUTH_KEY) || 'null'); const u = t?.user || t?.currentSession?.user; if (u?.id && (t.refresh_token || t.currentSession?.refresh_token)) return { id: u.id, email: u.email }; } catch { }
+  try { const l = JSON.parse(localStorage.getItem('rise-last-user') || 'null'); if (l?.id && localStorage.getItem(AUTH_KEY)) return l; } catch { }
+  return null;
+}
 (async () => {
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => { });
-  const { data } = await sb.auth.getSession();
-  if (!data.session) renderAuth();
+  const saved = savedUser();
+  if (saved) startFor(saved); // no need to wait for the internet
+  checkNet();
+  const ok = await withTimeout(ensureSb(), 10000, false);
+  if (!ok) { if (!S.user) renderAuth(); return; } // the library will load when the internet is back
+  let res = null;
+  try { res = await withTimeout(sb.auth.getSession(), 10000, null); } catch { }
+  if (res?.data?.session) { if (!S.user || S.user.id !== res.data.session.user.id) startFor(res.data.session.user); return; }
+  // no session: only show the sign-in page if nothing is saved on the phone (being offline never signs you out)
+  if (!S.user || !localStorage.getItem(AUTH_KEY)) { S.user = null; renderAuth(); }
 })();
 let _sw = null;
 document.addEventListener('touchstart', e => { const tg = e.target; if (!S.user || !MAIN.includes(S.view) || $('#sheet-root').innerHTML || document.querySelector('.viewer') || tg.closest('.cds,input,textarea,select,.tabs,.arcwrap,.cal,.viewer,.hm')) { _sw = null; return; } const p = e.touches[0]; _sw = { x: p.clientX, y: p.clientY, t: Date.now() }; }, { passive: true });
@@ -1760,6 +1920,6 @@ document.addEventListener('touchend', e => { if (!_sw) return; const p = e.chang
 let _lastY = 0;
 window.addEventListener('scroll', () => { const y = window.scrollY; const ns = document.querySelectorAll('.nav,.fab'); if (!ns.length) return; if (y > _lastY + 6 && y > 120) ns.forEach(n => n.classList.add('hide')); else if (y < _lastY - 6 || y < 120) ns.forEach(n => n.classList.remove('hide')); _lastY = y; }, { passive: true });
 window.__rise = { buildReminders: () => buildReminders() };
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { S.relOpen = false; if (S.view === 'person' && S.settings.relPin) { S.view = 'rel'; render(); } else if (S.view === 'rel') render(); } if (document.visibilityState === 'visible') { checkForUpdate(); if (S.user) { render(); flush(); scheduleReminderSync(); } } });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { S.relOpen = false; if (S.view === 'person' && S.settings.relPin) { S.view = 'rel'; render(); } else if (S.view === 'rel') render(); } if (document.visibilityState === 'visible') { checkForUpdate(); if (S.user) { render(); checkNet().then(ok => { if (ok) { flush(); scheduleReminderSync(); } }); } } });
 setTimeout(checkForUpdate, 3000);
 setInterval(() => { if (S.user && !$('#sheet-root').innerHTML && document.activeElement?.tagName !== 'TEXTAREA' && document.activeElement?.tagName !== 'INPUT') { const night = document.body.classList.contains('night'); applyTheme(); if (night !== document.body.classList.contains('night')) render(); } }, 60000);
