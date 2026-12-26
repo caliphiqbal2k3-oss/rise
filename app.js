@@ -9,7 +9,7 @@ const CFG = {
   key: 'sb_publishable_TKOn0esFhNFyVP_V-IRzng_9jLX0nuC',
   vapid: 'BNUbiXDUvBrCQ9jNINz3HB-l6SWbhPnO6JKPRXx0rdt_162OHddmY5YdWBjgbwhgrMbxLo58N2fykMe9_1c0r4A'
 };
-const APP_VERSION = '28';
+const APP_VERSION = '29';
 const SB_LIB = 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
 const AUTH_KEY = 'sb-' + new URL(CFG.url).hostname.split('.')[0] + '-auth-token';
 // Every request to Supabase gives up after a while, so a weak signal can never freeze syncing
@@ -407,6 +407,7 @@ function qadaCounts() {
   for (const p of PR) c[p] = Math.max(0, c[p]);
   return c;
 }
+const qadaLog = () => [...items('qada_done'), ...items('qada_add')].sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
 function prayerStreak() {
   let d = prayerDay(), n = 0; if (prayedCount(d) < 5) d = addDays(d, -1);
   while (prayedCount(d) === 5) { n++; d = addDays(d, -1); }
@@ -654,7 +655,7 @@ function vPrayers() {
     <div class="ptick">${PR.map(p => { const on = dp[p], miss = !on && isEnded(date, p, now) && date >= (S.settings.startDate || today()); return `<button class="${on ? 'on' : miss ? 'miss' : ''}" data-act="togglePrayer" data-arg="${p}"><span class="bx">${I.check}</span>${PN[p]}</button>`; }).join('')}</div>
     <p class="small" style="color:#5a5070;margin-top:8px">Tap to tick. Use the arrows above to correct any past day.</p></div>
    <div class="glass"><div class="hstack" style="justify-content:space-between"><h3 style="margin:0">Qada to make up · ${qt}</h3><button class="btn sm" data-act="sheetQadaAdd">Add older</button></div>
-    <div class="mt">${PR.map(p => `<div class="qrow"><b>${PN[p]}</b><span class="n">${qc[p]}</span><button class="btn sm ${qc[p] ? '' : 'sec2'}" data-act="qadaDone" data-arg="${p}" ${qc[p] ? '' : 'disabled style="opacity:.5"'}>Prayed qada</button></div>`).join('')}</div></div>
+    <div class="mt">${PR.map(p => `<div class="qrow"><b>${PN[p]}</b><span class="n">${qc[p]}</span><button class="btn sm ${qc[p] ? '' : 'sec2'}" data-act="qadaDone" data-arg="${p}" ${qc[p] ? '' : 'disabled style="opacity:.5"'}>Prayed qada</button></div>`).join('')}</div>${qadaLog().length ? '<button class="link mt" style="color:#7a5a20" data-act="sheetQadaLog">See and correct qada entries</button>' : ''}</div>
    ${historyCard()}
    ${calendarCard()}
   </div></div></div>`;
@@ -1122,8 +1123,8 @@ function vSettings() {
    <button class="row" data-act="sheetBodyRem"><span class="t"><b>Body measurements reminder</b><span>${DOWL[st.bodyDay]} at ${fmt12(st.bodyTime)}</span></span>${I.chev}</button>
    <button class="row" data-act="sheetRemTime"><span class="t"><b>Morning reminder time</b><span>${fmt12(st.remindTime)} · for exams, assignments, dates and zakat</span></span>${I.chev}</button></div>
   <div class="h2">Notifications</div><div class="list" style="padding:12px">
-   ${perm === 'granted' ? '<p class="small"><b>Notifications are on</b> for this phone.</p>' : perm === 'unsupported' ? '<p class="small">To get notifications on iPhone, open Rise from your Home Screen (Share → Add to Home Screen), then come back here.</p>' : '<button class="btn full" data-act="enablePush">Turn on notifications</button>'}
-   ${perm === 'granted' ? '<button class="link mt" data-act="testPush">Send a test notification</button>' : ''}
+   ${perm === 'granted' ? (S.pushOk === false ? '<p class="small"><b style="color:var(--danger)">This device is not connected.</b> Notifications are allowed, but they cannot reach it. Tap Reconnect.</p><button class="btn full mt" data-act="reconnectPush">Reconnect notifications</button>' : '<p class="small"><b>Notifications are on</b> for this phone.</p>') : perm === 'unsupported' ? '<p class="small">To get notifications on iPhone, open Rise from your Home Screen (Share → Add to Home Screen), then come back here.</p>' : '<button class="btn full" data-act="enablePush">Turn on notifications</button>'}
+   ${perm === 'granted' ? '<button class="link mt" data-act="testPush">Send a test notification</button>' + (S.pushOk === false ? '' : '<p class="small muted mt">Not arriving? <button class="link" data-act="reconnectPush">Reconnect notifications</button></p>') : ''}
    <div class="mt">${remRows.map(([k, l]) => `<div class="row"><span class="t"><b style="font-weight:400">${l}</b></span><button class="toggle ${r[k] ? 'on' : ''}" data-act="toggleRem" data-arg="${k}" aria-label="${l}"></button></div>`).join('')}</div></div>
   <div class="h2">App</div><div class="list">
    <button class="row" data-act="updateApp"><span class="t"><b>Check for updates</b><span>Version ${APP_VERSION} · get the newest version of Rise</span></span>${I.chev}</button></div>
@@ -1522,6 +1523,10 @@ const SHEETS = {
       ${ls.map(l => b('sheetLangLog', l.id, 'lang', 'c5', esc(l.data.name))).join('')}</div>`);
   },
   sheetQadaAdd() { openSheet(`<h2>Add older missed prayers</h2><p class="small muted">For prayers missed before you started using Rise.</p>${fld('Prayer', picks('prayer', PR.map(p => [p, PN[p]]), ['fajr'], false))}${fld('How many', inp('count', '', 'number', 'inputmode="numeric"'))}${saveBtns('saveQadaAdd')}`); },
+  sheetQadaLog() {
+    const L = qadaLog();
+    openSheet(`<h2>Qada entries</h2><p class="small muted">Delete an entry you added by mistake. The count is corrected straight away.</p><div class="list">${L.slice(0, 60).map(q => `<div class="row"><span class="t"><b>${q.kind === 'qada_done' ? `${PN[q.data.prayer]} · prayed qada` : `${PN[q.data.prayer]} · ${plural(+q.data.count || 0, 'older prayer')} added`}</b><span>${fmtDateY(q.data.date || ymd(new Date(q.created_at)))}</span></span><button class="link" style="color:var(--danger)" data-act="delItemAct" data-arg="${q.id}">Delete</button></div>`).join('') || '<div class="empty">No qada entries yet</div>'}</div>${L.length > 60 ? '<p class="small muted center mt">Showing the newest 60.</p>' : ''}`);
+  },
   sheetIqamah() { openSheet(`<h2>Iqamah after Adhan</h2><p class="small muted">Minutes after the Adhan.</p>${PR.map(p => `<div class="row"><span class="t"><b>${PN[p]}</b></span><input class="inp" name="iq_${p}" type="number" inputmode="numeric" value="${S.settings.iqamah[p]}" style="width:90px"></div>`).join('')}${saveBtns('saveIqamah')}`); },
   sheetFailed() { const L = failedList(); openSheet(`<h2>Changes not saved</h2><p class="small muted">Supabase refused these changes. They are still on this phone.</p><div class="list">${L.map(f => `<div class="row"><span class="t"><b>${esc(failedText(f.op))}</b><span>${fmtDate(ymd(new Date(f.at)))} · ${esc(f.err)}</span></span></div>`).join('')}</div><div class="actions"><button class="btn danger" data-act="failedDrop">Discard</button><button class="btn" data-act="failedRetry">Try again</button></div>`); },
   sheetName() { openSheet(`<h2>Your name</h2>${fld('Name', inp('name', S.settings.name))}${saveBtns('saveName')}`); },
@@ -1535,14 +1540,14 @@ const SHEETS = {
 function done(msg) { closeSheet(); render(); if (msg) toast(msg); }
 const need = (v, msg) => { if (v === '' || v == null || (typeof v === 'number' && isNaN(v))) { toast(msg); return false; } return true; };
 const ACT = {
-  go(v, _, keepTab) { if (v === 'azkar' && !keepTab && !['azkar', 'azkarEdit', 'duaEdit'].includes(S.view)) S.azTab = ''; S.view = v; if (v === 'prayers') S.prayerDate = prayerDay(); if (v === 'importTimes') importPreview = null; closeSheet(); render(); window.scrollTo(0, 0); },
+  go(v, _, keepTab) { if (v === 'azkar' && !keepTab && !['azkar', 'azkarEdit', 'duaEdit'].includes(S.view)) S.azTab = ''; S.view = v; if (v === 'prayers') S.prayerDate = prayerDay(); if (v === 'importTimes') importPreview = null; if (v === 'settings') checkPush(); closeSheet(); render(); window.scrollTo(0, 0); },
   closeBg(_, e) { if (e.target.classList.contains('sheet-bg')) closeSheet(); },
   pDay(n) { S.prayerDate = addDays(S.prayerDate, +n); render(); },
   pGoDate(d) { S.prayerDate = d; render(); window.scrollTo({ top: 300, behavior: 'smooth' }); },
   calMove(n) { const t = parseYmd(today()); const cm = S.calMonth || [t.getFullYear(), t.getMonth()]; const d = new Date(cm[0], cm[1] + +n, 1); S.calMonth = [d.getFullYear(), d.getMonth()]; render(); },
   histTab(k) { S.histTab = k; render(); },
   togglePrayer(p) { const d = S.prayerDate; if (d > today()) return toast("You can't tick a future day"); const was = !!(day(d).prayers || {})[p]; dayWithUndo(d, x => { x.prayers = x.prayers || {}; x.prayers[p] = !x.prayers[p]; }, was, PN[p] + ' unticked'); render(); },
-  qadaDone(p) { addItem('qada_done', { prayer: p, date: today() }); render(); toast(`${PN[p]} qada recorded`); },
+  qadaDone(p) { const it = addItem('qada_done', { prayer: p, date: today() }); render(); toast(`${PN[p]} qada recorded`, () => { delItem(it.id); render(); }); },
   saveQadaAdd() { const c = num('count'); const p = picked('prayer')[0]; if (!need(c, 'Enter how many')) return; addItem('qada_add', { prayer: p, count: c }); done(`Added ${c} ${PN[p]}`); },
   saveGym(date) { const st = picked('status')[0]; if (!st) return toast('Choose Went or Didn\'t go'); setDay(date, x => { x.gym = { status: st, trained: st === 'went' ? picked('trained') : [], note: val('note') }; }); done('Gym saved'); },
   saveQuran(id) {
@@ -1754,7 +1759,7 @@ const ACT = {
   updateApp() { updateApp(true); },
   failedDrop() { if (!confirm('Discard these changes? This cannot be undone.')) return; localStorage.removeItem(failedKey()); done('Discarded'); },
   failedRetry() { const ops = failedList().map(f => f.op); localStorage.removeItem(failedKey()); queue = [...(inflight ? [inflight] : []), ...ops, ...queue.filter(q => q !== inflight)]; saveQueue(); done('Trying again…'); flushSoon(100); },
-  enablePush, testPush,
+  enablePush, testPush, reconnectPush,
   authMode(m) { authMode = m; renderAuth(); },
   doAuth
 };
@@ -1859,8 +1864,35 @@ async function enablePush() {
     const j = sub.toJSON();
     const { error } = await sb.from('push_subs').upsert({ user_id: S.user.id, endpoint: j.endpoint, keys: j.keys }, { onConflict: 'endpoint' });
     if (error) throw error;
-    resyncReminders(); render(); toast('Notifications are on');
+    S.pushOk = true; resyncReminders(); render(); toast('Notifications are on');
   } catch (e) { console.warn(e); toast('Could not turn on notifications'); }
+}
+// is this device still on the list that notifications are sent to?
+async function checkPush() {
+  if (typeof Notification === 'undefined' || Notification.permission !== 'granted' || !('serviceWorker' in navigator) || !S.online || !sb) return;
+  try {
+    const reg = await withTimeout(navigator.serviceWorker.ready, 5000, null); if (!reg?.pushManager) return;
+    const sub = await reg.pushManager.getSubscription(); let ok = false;
+    if (sub) { const { data, error } = await sb.from('push_subs').select('id').eq('endpoint', sub.endpoint); if (error) return; ok = data.length > 0; }
+    if (S.pushOk !== ok) { S.pushOk = ok; if (S.view === 'settings' && !$('#sheet-root').innerHTML) render(); }
+  } catch (e) { console.warn('push check', e); }
+}
+let reconnecting = false;
+async function reconnectPush() { // gives this device a fresh address for notifications and removes the old one
+  if (reconnecting) return; if (!S.online || !sb) return toast("You're offline · this needs the internet");
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) return toast('Open Rise from your Home Screen first');
+  reconnecting = true; toast('Reconnecting…');
+  try {
+    const reg = await withTimeout(navigator.serviceWorker.ready, 10000, null); if (!reg) throw new Error('not ready');
+    const old = await reg.pushManager.getSubscription(), oldEnd = old?.endpoint; if (old) await old.unsubscribe();
+    S.pushOk = false; // until the new address is saved
+    const j = (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64(CFG.vapid) })).toJSON();
+    const { error } = await sb.from('push_subs').upsert({ user_id: S.user.id, endpoint: j.endpoint, keys: j.keys }, { onConflict: 'endpoint' });
+    if (error) throw error;
+    if (oldEnd && oldEnd !== j.endpoint) await sb.from('push_subs').delete().eq('endpoint', oldEnd);
+    S.pushOk = true; resyncReminders(); render(); toast('Reconnected · send a test to check');
+  } catch (e) { console.warn('reconnect', e); render(); toast('Could not reconnect · try again'); }
+  finally { reconnecting = false; }
 }
 async function testPush() {
   const { error } = await sb.from('reminders').insert({ user_id: S.user.id, at: new Date().toISOString(), title: 'Rise', body: 'Notifications are working. 🌙', tag: 'test-' + Date.now(), url: './' });
