@@ -9,7 +9,7 @@ const CFG = {
   key: 'sb_publishable_TKOn0esFhNFyVP_V-IRzng_9jLX0nuC',
   vapid: 'BNUbiXDUvBrCQ9jNINz3HB-l6SWbhPnO6JKPRXx0rdt_162OHddmY5YdWBjgbwhgrMbxLo58N2fykMe9_1c0r4A'
 };
-const APP_VERSION = '26';
+const APP_VERSION = '27';
 const SB_LIB = 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
 const AUTH_KEY = 'sb-' + new URL(CFG.url).hostname.split('.')[0] + '-auth-token';
 // Every request to Supabase gives up after a while, so a weak signal can never freeze syncing
@@ -195,7 +195,7 @@ function enqueue(op) {
   // collapse repeated writes to the same row
   if (op.type === 'upsert') { const k = op.table + ':' + op.key; queue = queue.filter(q => q === inflight || !(q.type === 'upsert' && q.table + ':' + q.key === k)); }
   op.t = Date.now();
-  queue.push(op); saveQueue(); saveCache(); flushSoon(); scheduleReminderSync();
+  queue.push(op); saveQueue(); saveCache(); flushSoon(); scheduleReminderSync(op.table === 'days' ? 1200 : 150);
 }
 let flushTimer = null, flushing = null, inflight = null, retryTimer = null, retryWait = 5000;
 function flushSoon(ms = 600) { clearTimeout(flushTimer); flushTimer = setTimeout(flush, ms); }
@@ -260,7 +260,7 @@ function backOnline() { // runs by itself when the connection returns: send save
     if (!S.online) return;
     try { await loadAll(); S.loaded = true; seedAzkar(); migrateDuaOrder(); } catch (e) { console.warn('refresh', e); }
     if (!$('#sheet-root').innerHTML) render();
-    startRealtime(); scheduleReminderSync();
+    startRealtime(); resyncReminders();
     if (S.wasOffline) { S.wasOffline = false; toast(hadQueue ? 'Back online · your changes are saved' : 'Back online · up to date'); }
   })().finally(() => { reviving = null; });
   return reviving;
@@ -304,7 +304,7 @@ async function loadAll() {
   applyPending([...recentSent.filter(r => r.t >= started - 2000).map(r => r.op), ...queue]);
   S.items.sort((a, b) => a.created_at < b.created_at ? -1 : 1);
   if (!st.length) firstRun();
-  saveCache();
+  S.ready = true; saveCache();
 }
 function firstRun() {
   S.settings.startDate = prayerDay();
@@ -416,7 +416,7 @@ function calPicker(name, sel, nMonths = 4) {
       cells += `<button type="button" class="pick calday ${sel.includes(v) ? 'on' : ''} ${examDays.has(v) ? 'exam' : ''}" data-pick="${name}" data-multi="1" data-v="${v}" ${past ? 'disabled' : ''}>${d}</button>`; }
     out += `<div class="calmo" data-m="${i}" ${i ? 'hidden' : ''}><div class="calhd"><button type="button" class="calnav" data-cal="-1" ${i ? '' : 'disabled'} aria-label="Previous month">‹</button><b>${MONL[first.getMonth()]} ${first.getFullYear()}</b><button type="button" class="calnav" data-cal="1" ${i < nMonths - 1 ? '' : 'disabled'} aria-label="Next month">›</button></div><div class="calgrid">${cells}</div></div>`;
   }
-  return `<div class="cal">${out}<p class="small muted" style="margin:6px 2px 0">Tap every date you will study this subject. Dates with a dot have an exam.</p></div>`;
+  return `<div class="cal-pick">${out}<p class="small muted" style="margin:6px 2px 0">Tap every date you will study this subject. Dates with a dot have an exam.</p></div>`;
 }
 const checkGroup = k => k.startsWith('ses') ? 'ses' : k;
 function checkGroups() { // everything that can be shown or hidden on the Today checklist
@@ -490,8 +490,11 @@ function pageTop(title, backTo) { return `<div class="ph-top">${backTo ? `<butto
 function ck(done) { return `<span class="ck ${done ? 'on' : ''}">${I.check}</span>`; }
 function icon(name, c) { return `<span class="ic ${c}">${I[name]}</span>`; }
 
+// when a new day starts (Fajr), a Prayers page that was showing "today" moves on to the new day; a past day you opened stays
+function rollDay() { const t = today(); if (S.day && S.day !== t && S.prayerDate === S.day) S.prayerDate = t; S.day = t; }
 function render() {
   if (!S.user) return;
+  rollDay();
   applyTheme();
   const v = VIEWS[S.view] || VIEWS.today;
   const html = (S.online ? '' : `<div class="offline">Offline · ${queue.length ? plural(queue.length, 'change') + ' saved on this phone' : 'showing your saved data'}</div>`) + v() + nav();
@@ -1540,7 +1543,8 @@ const ACT = {
   azTab(t) { S.azTab = t; render(); window.scrollTo(0, 0); if (t === 'duas') prefetchDuas(); },
   zikrTap(id) {
     const tab = S.azTab, z = zikrs().find(q => q.id === id), t = today(); if (!z) return;
-    setDay(t, x => { x.azkar = x.azkar || {}; const c = x.azkar[tab] = x.azkar[tab] || {}; c[id] = (c[id] || 0) >= z.data.count ? 0 : (c[id] || 0) + 1;
+    if ((((day(t).azkar || {})[tab] || {})[id] || 0) >= z.data.count) return; // already finished: an extra tap changes nothing
+    setDay(t, x => { x.azkar = x.azkar || {}; const c = x.azkar[tab] = x.azkar[tab] || {}; c[id] = (c[id] || 0) + 1;
       const all = zikrs().every(q => (c[q.id] || 0) >= q.data.count); x.azkar[tab + 'Done'] = all; });
     if (navigator.vibrate) navigator.vibrate(12);
     const y = window.scrollY; render(); window.scrollTo(0, y);
@@ -1741,16 +1745,34 @@ function buildReminders(since) {
   }
   return out;
 }
-let remTimer = null;
-function scheduleReminderSync() { clearTimeout(remTimer); remTimer = setTimeout(syncReminders, 4000); }
-async function syncReminders() {
-  if (!S.user || !S.online || !sb) return;
-  try {
-    const list = buildReminders();
-    const del = await sb.from('reminders').delete().eq('user_id', S.user.id).eq('sent', false);
-    if (del.error) return; // reminder service not set up yet
-    if (list.length) await sb.from('reminders').insert(list.map(x => ({ user_id: S.user.id, at: x.at, title: x.title, body: x.body, tag: x.tag, url: x.url })));
-  } catch (e) { console.warn('reminders', e); }
+// The whole list is swapped in one step by replace_reminders() on Supabase: either the new list is stored, or the old one stays.
+let remTimer = null, remBusy = null, remAgain = false, remSent = '', remWait = 10000;
+function scheduleReminderSync(ms = 1000, retry = false) { if (!retry) remWait = 10000; clearTimeout(remTimer); remTimer = setTimeout(() => { remTimer = null; syncReminders(); }, ms); }
+function syncReminders() {
+  if (remBusy) { remAgain = true; return remBusy; }
+  if (!S.user || !S.ready || !S.online || !sb) return Promise.resolve(); // sent when Rise is back online or opened again
+  remBusy = (async () => {
+    let ok = false;
+    try {
+      const list = buildReminders().map(x => ({ at: x.at, title: x.title, body: x.body, tag: x.tag, url: x.url })), sig = JSON.stringify(list);
+      if (sig === remSent) ok = true; // nothing changed since the last time
+      else {
+        const { error } = await sb.rpc('replace_reminders', { list });
+        if (error) console.warn('reminders', error); else { ok = true; remSent = sig; }
+      }
+    } catch (e) { console.warn('reminders', e); }
+    return ok;
+  })().then(ok => {
+    remBusy = null;
+    if (remAgain) { remAgain = false; scheduleReminderSync(150); }
+    else if (!ok) { scheduleReminderSync(remWait, true); remWait = Math.min(remWait * 2, 300000); } // the old list is still there; try again
+  });
+  return remBusy;
+}
+function resyncReminders() { remSent = ''; scheduleReminderSync(); } // on opening the app: always send, another device may have changed the list
+function sendNow() { // Rise is being closed: don't wait for the timers
+  if (queue.length) { clearTimeout(flushTimer); flush(); }
+  if (remTimer) { clearTimeout(remTimer); remTimer = null; syncReminders(); }
 }
 const b64 = s => { const p = '='.repeat((4 - s.length % 4) % 4); const r = atob((s + p).replace(/-/g, '+').replace(/_/g, '/')); return Uint8Array.from([...r].map(c => c.charCodeAt(0))); };
 async function enablePush() {
@@ -1762,7 +1784,7 @@ async function enablePush() {
     const j = sub.toJSON();
     const { error } = await sb.from('push_subs').upsert({ user_id: S.user.id, endpoint: j.endpoint, keys: j.keys }, { onConflict: 'endpoint' });
     if (error) throw error;
-    syncReminders(); render(); toast('Notifications are on');
+    resyncReminders(); render(); toast('Notifications are on');
   } catch (e) { console.warn(e); toast('Could not turn on notifications'); }
 }
 async function testPush() {
@@ -1846,12 +1868,12 @@ async function startFor(user) {
   try { localStorage.setItem('rise-last-user', JSON.stringify(S.user)); } catch { }
   const qs = new URLSearchParams(location.search), v = qs.get('v'); if (v && VIEWS[v]) S.view = v; if (qs.get('t')) S.azTab = qs.get('t');
   S.prayerDate = prayerDay();
-  const had = await loadCache();
+  const had = await loadCache(); S.ready = had; // reminders are only worked out from real data, never from an empty app
   if (had || !S.online) render(); // open straight away with what is saved on the phone
   if (!S.online) { setNet(false); return; }
   try { await loadAll(); S.loaded = true; seedAzkar(); migrateDuaOrder(); }
   catch (e) { console.warn('load', e); if (!S.items.length && !Object.keys(S.days).length && S.online) toast('Could not load your data. Check your connection.'); }
-  S.prayerDate = prayerDay(); render(); flush(); scheduleReminderSync(); startRealtime();
+  S.prayerDate = prayerDay(); render(); flush(); resyncReminders(); startRealtime();
 }
 function migrateDuaOrder() {
   if ((S.settings.duaOrderV || 1) >= 2 || !S.settings.azkarSeeded) return;
@@ -1920,6 +1942,6 @@ document.addEventListener('touchend', e => { if (!_sw) return; const p = e.chang
 let _lastY = 0;
 window.addEventListener('scroll', () => { const y = window.scrollY; const ns = document.querySelectorAll('.nav,.fab'); if (!ns.length) return; if (y > _lastY + 6 && y > 120) ns.forEach(n => n.classList.add('hide')); else if (y < _lastY - 6 || y < 120) ns.forEach(n => n.classList.remove('hide')); _lastY = y; }, { passive: true });
 window.__rise = { buildReminders: () => buildReminders() };
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { S.relOpen = false; if (S.view === 'person' && S.settings.relPin) { S.view = 'rel'; render(); } else if (S.view === 'rel') render(); } if (document.visibilityState === 'visible') { checkForUpdate(); if (S.user) { render(); checkNet().then(ok => { if (ok) { flush(); scheduleReminderSync(); } }); } } });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { sendNow(); S.relOpen = false; if (S.view === 'person' && S.settings.relPin) { S.view = 'rel'; render(); } else if (S.view === 'rel') render(); } if (document.visibilityState === 'visible') { checkForUpdate(); if (S.user) { render(); checkNet().then(ok => { if (ok) { flush(); resyncReminders(); } }); } } });
 setTimeout(checkForUpdate, 3000);
 setInterval(() => { if (S.user && !$('#sheet-root').innerHTML && document.activeElement?.tagName !== 'TEXTAREA' && document.activeElement?.tagName !== 'INPUT') { const night = document.body.classList.contains('night'); applyTheme(); if (night !== document.body.classList.contains('night')) render(); } }, 60000);
