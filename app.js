@@ -9,7 +9,7 @@ const CFG = {
   key: 'sb_publishable_TKOn0esFhNFyVP_V-IRzng_9jLX0nuC',
   vapid: 'BNUbiXDUvBrCQ9jNINz3HB-l6SWbhPnO6JKPRXx0rdt_162OHddmY5YdWBjgbwhgrMbxLo58N2fykMe9_1c0r4A'
 };
-const APP_VERSION = '27';
+const APP_VERSION = '28';
 const SB_LIB = 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
 const AUTH_KEY = 'sb-' + new URL(CFG.url).hostname.split('.')[0] + '-auth-token';
 // Every request to Supabase gives up after a while, so a weak signal can never freeze syncing
@@ -162,6 +162,7 @@ async function loadCache() {
   if (!c) try { c = JSON.parse(localStorage.getItem(cacheKey()) || 'null'); } catch { }
   if (!c) return false;
   S.settings = mergeDef(c.settings); S.days = c.days || {}; S.items = c.items || []; S.times = c.times || {};
+  srv['settings:me'] = structuredClone(c.settings || {}); for (const [k, v] of Object.entries(S.days)) srv['days:' + k] = v; for (const i of S.items) srv['items:' + i.id] = i.data;
   applyPending(queue); // changes made after the copy was saved
   return true;
 }
@@ -179,19 +180,59 @@ function applyPending(ops) {
 
 /* ---------------- sync queue: every change is kept on the phone until Supabase confirms it ---------------- */
 let queue = [], recentSent = [];
-function loadQueue() { try { queue = JSON.parse(localStorage.getItem(queueKey()) || '[]'); } catch { queue = []; } }
+let queueInIdb = false; // true when the phone's small storage was full and the list had to go to the bigger one
+async function loadQueue() {
+  try { const big = await idbGet(queueKey()); if (Array.isArray(big) && big.length) { queue = big; queueInIdb = true; return; } } catch { }
+  try { queue = JSON.parse(localStorage.getItem(queueKey()) || '[]'); } catch { queue = []; }
+}
 function saveQueue() {
   const txt = JSON.stringify(queue);
-  try { localStorage.setItem(queueKey(), txt); }
+  const small = () => { localStorage.setItem(queueKey(), txt); if (queueInIdb) { queueInIdb = false; idbDel(queueKey()); } };
+  try { small(); }
   catch { // phone storage full: drop the old-style copy of the data (it lives in IndexedDB now) and try again
-    try { for (const k of Object.keys(localStorage)) if (k.startsWith('rise-cache-')) localStorage.removeItem(k); localStorage.setItem(queueKey(), txt); }
-    catch { idbSet(queueKey(), queue).catch(() => { }); }
+    try { for (const k of Object.keys(localStorage)) if (k.startsWith('rise-cache-')) localStorage.removeItem(k); small(); }
+    catch { queueInIdb = true; idbSet(queueKey(), JSON.parse(txt)).then(() => localStorage.removeItem(queueKey())).catch(() => { }); }
   }
 }
 function keepFailed(op, err) { // Supabase refused this change for good: keep it on the phone instead of throwing it away
   try { const f = JSON.parse(localStorage.getItem(failedKey()) || '[]'); f.push({ op, err: err?.message || String(err), at: new Date().toISOString() }); localStorage.setItem(failedKey(), JSON.stringify(f.slice(-200))); } catch { }
+  toast('A change could not be saved · see Settings → Your data');
+}
+const failedList = () => { try { return JSON.parse(localStorage.getItem(failedKey()) || '[]'); } catch { return []; } };
+const KIND_TXT = { exam: 'Exam', assignment: 'Assignment', session: 'Study session', reminder: 'Reminder', person: 'Relationships', event: 'Important date', zakat: 'Zakat date', fast: 'Fasts', nazr: 'Nazr', note: 'Note', movie: 'Movie', task: 'Task', body: 'Measurement', quran: 'Quran reading', khatam: 'Quran round', qada_done: 'Qada prayed', qada_add: 'Older qada', language: 'Language', langlog: 'Language session', phrase: 'Phrase', zikr: 'Zikr', dua: "Du'a" };
+const failedText = o => o.table === 'days' ? 'Your day · ' + fmtDate(o.row.day) : o.table === 'settings' ? 'Settings' : o.table === 'prayer_times' ? 'Prayer times' : o.type === 'delete' ? 'Something you deleted' : KIND_TXT[o.row?.kind] || 'Saved item';
+
+/* ---------------- two devices: a change only touches what you changed, the rest is kept from the other device ---------------- */
+const srv = {}; // last version known to be on Supabase
+const plain = v => v && typeof v === 'object' && !Array.isArray(v);
+const canon = v => Array.isArray(v) ? '[' + v.map(canon).join() + ']' : plain(v) ? '{' + Object.keys(v).filter(k => v[k] !== undefined).sort().map(k => JSON.stringify(k) + ':' + canon(v[k])).join() + '}' : JSON.stringify(v ?? null);
+const same = (a, b) => canon(a) === canon(b);
+function merge3(base, mine, theirs) {
+  const out = {};
+  for (const k of new Set([...Object.keys(theirs), ...Object.keys(mine)])) {
+    const b = base[k], m = mine[k], t = theirs[k];
+    const v = same(m, b) ? t : plain(m) && plain(t) ? merge3(plain(b) ? b : {}, m, t) : m;
+    if (v !== undefined) out[k] = v;
+  }
+  return out;
+}
+function baseFor(op) { // what this row looked like before the change
+  const k = op.table + ':' + op.key, waiting = queue.find(q => q !== inflight && q.type === 'upsert' && q.table + ':' + q.key === k);
+  if (waiting) return waiting.base;
+  if (inflight && inflight.type === 'upsert' && inflight.table + ':' + inflight.key === k) return inflight.mine || inflight.row.data;
+  return srv[k] || (op.table === 'days' ? {} : undefined);
+}
+async function mergeServer(op) { // returns an answer only if Supabase could not be read
+  if (!op.base) return null;
+  let q = sb.from(op.table).select('data'); q = op.table === 'items' ? q.eq('id', op.row.id) : q.eq('user_id', op.row.user_id); if (op.table === 'days') q = q.eq('day', op.row.day);
+  const r = await q; if (r.error) return r;
+  const cur = r.data?.[0]?.data; if (!cur || same(cur, op.base)) return null;
+  const m = merge3(op.base, op.row.data, cur);
+  if (!same(m, op.row.data)) { op.mine = op.row.data; op.row = { ...op.row, data: m }; }
+  return null;
 }
 function enqueue(op) {
+  if (op.type === 'upsert' && ['days', 'items', 'settings'].includes(op.table)) { const b = baseFor(op); if (b && JSON.stringify(b).length < 50000) op.base = structuredClone(b); }
   // collapse repeated writes to the same row
   if (op.type === 'upsert') { const k = op.table + ':' + op.key; queue = queue.filter(q => q === inflight || !(q.type === 'upsert' && q.table + ':' + q.key === k)); }
   op.t = Date.now();
@@ -201,7 +242,7 @@ let flushTimer = null, flushing = null, inflight = null, retryTimer = null, retr
 function flushSoon(ms = 600) { clearTimeout(flushTimer); flushTimer = setTimeout(flush, ms); }
 function retryLater() { clearTimeout(retryTimer); retryTimer = setTimeout(() => { if (S.online) flush(); else checkNet(); }, retryWait); retryWait = Math.min(retryWait * 2, 60000); }
 const isNetErr = r => !r || r.status === 0 || /fetch|network|load failed|abort|timed? ?out|offline/i.test(r.error?.message || '');
-const isAuthErr = r => r.status === 401 || r.status === 403 || ['PGRST301', 'PGRST302', 'PGRST303', '42501'].includes(r.error?.code) || /jwt/i.test(r.error?.message || '');
+const isAuthErr = r => r.status === 401 || ['PGRST301', 'PGRST302', 'PGRST303'].includes(r.error?.code) || /jwt/i.test(r.error?.message || '');
 const isLaterErr = r => r.status >= 500 || r.status === 408 || r.status === 429;
 function flush() {
   if (flushing) return flushing;
@@ -213,7 +254,7 @@ function flush() {
       const op = queue[0]; inflight = op;
       let res;
       try {
-        if (op.type === 'upsert') res = await sb.from(op.table).upsert(op.row, op.onConflict ? { onConflict: op.onConflict } : undefined);
+        if (op.type === 'upsert') res = await mergeServer(op) || await sb.from(op.table).upsert(op.row, op.onConflict ? { onConflict: op.onConflict } : undefined);
         else if (op.type === 'delete') { let q = sb.from(op.table).delete(); for (const [k, v] of Object.entries(op.match)) q = q.eq(k, v); res = await q; }
         else res = { error: null };
       } catch (e) { res = { error: { message: String(e?.message || e) }, status: 0 }; }
@@ -223,8 +264,12 @@ function flush() {
         if (isNetErr(res)) { setNet(false); break; }               // no internet: keep it, try again when back
         if (isAuthErr(res) || isLaterErr(res)) { retryLater(); break; } // sign-in needs refreshing or Supabase is busy: keep it
         keepFailed(op, res.error);                                   // refused for good: set aside, not lost
-      } else { setNet(true); recentSent.push({ op, t: Date.now() }); }
+      } else {
+        setNet(true); recentSent.push({ op, t: Date.now() });
+        if (op.type === 'upsert' && op.row.data) srv[op.table + ':' + op.key] = op.row.data; else if (op.type === 'delete') delete srv['items:' + op.match.id];
+      }
       queue = queue.filter(q => q !== op);
+      if (!res.error && op.mine && !queue.some(q => q.table === op.table && (q.key === op.key || q.match?.id === op.key))) { applyPending([op]); saveCache(); if (!$('#sheet-root').innerHTML) render(); }
       saveQueue();
     }
     if (!queue.length) retryWait = 5000;
@@ -249,6 +294,13 @@ function checkNet() {
     .then(ok => { setNet(ok); return ok; }).finally(() => { checking = null; });
   return checking;
 }
+// coming back to Rise: get what the other device changed while this one was asleep
+let refreshing = null;
+function refresh() {
+  if (refreshing || reviving || !S.user || Date.now() - (S.loadedAt || 0) < 30000) return refreshing || reviving || Promise.resolve();
+  refreshing = loadAll().then(() => { S.loaded = true; if (!$('#sheet-root').innerHTML) render(); }).catch(e => console.warn('refresh', e)).finally(() => { refreshing = null; });
+  return refreshing;
+}
 let reviving = null;
 function backOnline() { // runs by itself when the connection returns: send saved changes, then fetch the newest data
   if (reviving || !S.user) return reviving;
@@ -269,7 +321,7 @@ window.addEventListener('online', () => checkNet());
 window.addEventListener('offline', () => setNet(false));
 
 /* ---------------- data operations ---------------- */
-function saveSettings() { enqueue({ type: 'upsert', table: 'settings', key: 'me', row: { user_id: S.user.id, data: S.settings, updated_at: new Date().toISOString() } }); }
+function saveSettings() { enqueue({ type: 'upsert', table: 'settings', key: 'me', row: { user_id: S.user.id, data: structuredClone(S.settings), updated_at: new Date().toISOString() } }); }
 function day(date) { return S.days[date] || {}; }
 function setDay(date, fn) {
   const d = structuredClone(day(date)); fn(d); S.days[date] = d;
@@ -293,10 +345,12 @@ async function loadAll() {
   let st, ds, its, tms;
   try { [st, ds, its, tms] = await Promise.all([all('settings'), allF('days', q => q.gte('day', cut)), all('items'), all('prayer_times')]); }
   catch (e) { if (isNetErr({ error: e })) setNet(false); throw e; }
-  setNet(true);
+  setNet(true); S.loadedAt = Date.now();
+  if (st[0]) srv['settings:me'] = structuredClone(st[0].data); for (const r of ds) srv['days:' + r.day] = r.data; for (const r of its) srv['items:' + r.id] = r.data;
+  for (const r of recentSent) if (r.t >= started - 2000 && r.op.type === 'upsert' && r.op.row.data) srv[r.op.table + ':' + r.op.key] = r.op.row.data;
   S.settings = mergeDef(st[0]?.data);
   const days = {}; for (const [k, v] of Object.entries(S.days)) if (k < cut) days[k] = v; for (const r of ds) days[r.day] = r.data; S.days = days;
-  loadOlderDays = async () => { try { const old = await allF('days', q => q.lt('day', cut)); for (const r of old) if (!queue.some(o => o.table === 'days' && o.key === r.day)) S.days[r.day] = r.data; S.allDays = true; saveCache(); render(); } catch (e) { console.warn('older days', e); } };
+  loadOlderDays = async () => { try { const old = await allF('days', q => q.lt('day', cut)); for (const r of old) { srv['days:' + r.day] = r.data; if (!queue.some(o => o.table === 'days' && o.key === r.day)) S.days[r.day] = r.data; } S.allDays = true; saveCache(); render(); } catch (e) { console.warn('older days', e); } };
   setTimeout(() => loadOlderDays(), 1500);
   S.items = its.map(r => ({ id: r.id, kind: r.kind, data: r.data, created_at: r.created_at }));
   const times = {}; for (const r of tms) times[r.day] = { fajr: r.fajr, sunrise: r.sunrise, dhuhr: r.dhuhr, asr: r.asr, maghrib: r.maghrib, isha: r.isha }; S.times = times;
@@ -317,13 +371,13 @@ const hijriFmt = new Intl.DateTimeFormat('en-u-ca-islamic-umalqura-nu-latn', { d
 function uq(s) { const p = hijriFmt.formatToParts(new Date(parseYmd(s).getTime() + 12 * 3600e3)); const g = t => +p.find(x => x.type === t).value; return { d: g('day'), m: g('month'), y: parseInt(p.find(x => x.type === 'year').value) }; }
 function hijri(s) {
   const adj = S.settings.hijriAdjust || 0;
-  if (adj) return uq(addDays(s, -adj));
+  if (adj) return uq(addDays(s, adj)); // + moves the Islamic date forward
   const a = S.settings.hijriAnchor;
   if (a && a.off) { const u = uq(s); if (u.m === a.m && u.y === a.y) { const sh = uq(addDays(s, -a.off)); if (sh.m === a.m) return sh; } }
   return uq(s);
 }
 const hijriText = s => { const h = hijri(s); return `${h.d} ${HM[h.m - 1]} ${h.y}`; };
-function findGregorian(hd, hm, fromDate) { for (let i = 0; i < 400; i++) { const s = addDays(fromDate, i); const h = hijri(s); if (h.m === hm && h.d === hd) return s; } return null; }
+function findGregorian(hd, hm, fromDate) { for (let i = 0; i < 400; i++) { const s = addDays(fromDate, i); const h = hijri(s); if (h.m === hm && (h.d === hd || (hd === 30 && h.d === 29 && hijri(addDays(s, 1)).d === 1))) return s; } /* the 30th in a 29-day month: its last day */ return null; }
 
 /* ---------------- prayer times ---------------- */
 function timesFor(date) { const t = S.times[date]; return t ? { ...t, est: false } : { ...calcTimes(date), est: true }; }
@@ -370,6 +424,7 @@ const langMinutes = (id, date) => items('langlog').filter(l => l.data.langId ===
 const quranLogs = () => items('quran').sort((a, b) => (a.data.date + a.created_at < b.data.date + b.created_at ? -1 : 1));
 const quranToday = date => quranLogs().filter(q => q.data.date === date);
 const quranMinutes = date => quranToday(date).reduce((a, q) => a + (+q.data.minutes || 0), 0);
+const quranLast = () => { const rs = roundStart(); return quranLogs().filter(q => q.created_at > rs).at(-1); }; // last reading of the current round
 const quranDone = date => { const l = quranToday(date); return l.length > 0 && (quranMinutes(date) >= S.settings.quranGoal || l.some(q => !q.data.minutes)); };
 const isGymDay = date => S.settings.gymDays.includes(parseYmd(date).getDay());
 function tasksFor(date) { const wd = parseYmd(date).getDay(); return items('task').filter(t => t.data.repeat === 'daily' || (t.data.repeat === 'weekdays' && (t.data.weekdays || []).includes(wd)) || (t.data.repeat === 'once' && t.data.date === date)); }
@@ -384,9 +439,11 @@ function remOn(m, d) {
   return r === 'daily' || (x.weekdays || []).includes(parseYmd(d).getDay());
 }
 const remDone = (m, d, tm) => !!m.data.done || !!(m.data.doneAt || {})[d + ' ' + tm];
-function remNext(m, from) { // first date from `from` that still has a time not ticked
+// a one-time reminder waits until you tick it; a repeating one moves on by itself once its time has passed
+const remOpen = (m, d, tm) => !remDone(m, d, tm) && ((remRep(m) === 'once' && remTimes(m).length === 1) || at(d, tm) > new Date());
+function remNext(m, from) { // first date from `from` that still has an open time
   const r = remRep(m), lim = r === 'dates' ? Math.max(0, ...(m.data.dates || []).map(d => diffDays(from, d))) : r === 'once' ? Math.max(0, diffDays(from, m.data.date)) : 400;
-  for (let i = 0; i <= lim; i++) { const d = addDays(from, i); if (remOn(m, d) && remTimes(m).some(tm => !remDone(m, d, tm))) return d; }
+  for (let i = 0; i <= lim; i++) { const d = addDays(from, i); if (remOn(m, d) && remTimes(m).some(tm => remOpen(m, d, tm))) return d; }
   return null;
 }
 const remTimeRow = v => `<div class="rtime"><input class="inp" type="time" name="rtime" value="${v}"><button type="button" class="ses-del" data-act="delRemTime" aria-label="Remove time">${I.trash}</button></div>`;
@@ -433,7 +490,7 @@ function checklist(date) {
   const pdte = date === today() ? prayerDay() : date, pc = prayedCount(pdte);
   L.push({ key: 'prayers', icon: 'mosque', c: 'c2', title: 'Prayers', sub: `${pc} of 5 prayed${pdte !== date ? ' · ' + DOWL[parseYmd(pdte).getDay()] + ' until Fajr' : ''}`, done: pc === 5, act: 'go', arg: 'prayers' });
   if (isGymDay(date)) { const g = d.gym || {}; L.push({ key: 'gym', icon: 'dumbbell', c: 'c1', title: 'Gym', sub: g.status === 'went' ? (g.trained?.length ? g.trained.join(', ') : 'Went') : g.status === 'skipped' ? "Didn't go" : fmt12(S.settings.gymTimes[parseYmd(date).getDay()]), done: g.status === 'went', act: 'sheetGym', arg: date }); }
-  const qm = quranMinutes(date), last = quranLogs().at(-1);
+  const qm = quranMinutes(date), last = quranLast();
   L.push({ key: 'quran', icon: 'book', c: 'c3', title: `Quran · ${S.settings.quranGoal} min`, sub: quranToday(date).length ? `${qm} min today` : last ? `Continue from page ${last.data.page} · ${SURAH[last.data.surah]}` : 'Start reading', done: quranDone(date), act: 'sheetQuran', arg: date });
   for (const l of langs()) { const m = langMinutes(l.id, date); L.push({ key: 'lang' + l.id, dragon: l.data.icon === 'dragon', icon: 'lang', c: 'c5', title: `${l.data.name} · ${l.data.minutes} min`, sub: m ? `${m} min today` : `Streak ${langStreak(l)} days`, done: m >= l.data.minutes, act: 'sheetLangLog', arg: l.id }); }
   for (const s of sessionsFor(date)) L.push({ key: 'ses' + s.id, icon: 'cap', c: 'c2', title: s.data.subject, sub: `Study · ${fmt12(s.data.start)}${s.data.end ? '–' + fmt12(s.data.end) : ''}`, done: !!(d.sessions || {})[s.id], act: 'toggleSession', arg: s.id + '|' + date, tick: true });
@@ -517,7 +574,7 @@ function render() {
 /* ---------- Today ---------- */
 function vToday() {
   const t = today(), d = parseYmd(t), dd = day(t);
-  const L = checklist(t), done = L.filter(x => x.done).length;
+  const L = checklist(t), done = L.filter(x => x.done).length, share = L.length ? done / L.length * 100 : 0;
   const pdT = prayerDay(), pc = prayedCount(pdT), qc = qadaCounts(), qadaTotal = PR.reduce((a, p) => a + qc[p], 0);
   const last = quranLogs().at(-1), page = currentPage();
   const water = round(dd.water || 0), wg = S.settings.waterGoal;
@@ -531,14 +588,14 @@ function vToday() {
    <button class="prayer" data-act="go" data-arg="prayers"><small id="pc-label">${ps.inIqamah ? 'Iqamah in' : 'Next prayer'}</small><div class="n" id="pc-name">${ps.inIqamah ? PN[ps.cur.p] + ' · Adhan ' + fmt12(timesFor(ps.cur.date)[ps.cur.p]) : PN[ps.next.p] + ' · ' + fmt12(timesFor(ps.next.date)[ps.next.p])}</div><div class="cd" id="pc-cd">--:--:--</div>
     <div class="pills">${PR.map(p => { const nxt = (ps.inIqamah ? ps.cur.p : ps.next.p) === p; const dn = (day(pdT).prayers || {})[p]; return `<span class="${nxt ? 'on' : dn ? 'done' : ''}">${PN[p]}</span>`; }).join('')}</div></button>
    <div class="grid">
-    <div class="card">${icon('tasks', 'c1')}<div class="pct">${Math.round(done / L.length * 100)}%</div><div class="lbl">Today's tasks</div><div class="big">${done} <span>/${L.length}</span></div><div class="bar"><i style="width:${done / L.length * 100}%;background:#4E7A4F"></i></div></div>
+    <div class="card">${icon('tasks', 'c1')}<div class="pct">${Math.round(share)}%</div><div class="lbl">Today's tasks</div><div class="big">${done} <span>/${L.length}</span></div><div class="bar"><i style="width:${share}%;background:#4E7A4F"></i></div></div>
     <button class="card" data-act="go" data-arg="prayers">${icon('mosque', 'c2')}<div class="pct v">${pc * 20}%</div><div class="lbl">Prayers</div><div class="big">${pc} <span>/5</span></div><div class="bar"><i style="width:${pc * 20}%;background:#7B4FE0"></i></div></button>
     <button class="card" data-act="go" data-arg="quran">${icon('book', 'c3')}<div class="pct">${Math.round(page / 604 * 100)}%</div><div class="lbl">Quran pages</div><div class="big">${page} <span>/604</span></div><div class="bar"><i style="width:${page / 604 * 100}%;background:#F0A43A"></i></div></button>
     <button class="card" data-act="sheetWater" data-arg="${t}">${icon('drop', 'c4')}<div class="pct b">${Math.min(100, Math.round(water / wg * 100))}%</div><div class="lbl">Water today</div><div class="big">${water} <span>L</span></div><div class="bar"><i style="width:${Math.min(100, water / wg * 100)}%;background:#3B82E8"></i></div></button>
    </div>
    <button class="score" data-act="go" data-arg="summary">${ring(score)}<div><h3>Daily score</h3><p>${prayerStreak()}-day prayer streak · ${qadaTotal} qada left<br>${gymT}</p></div></button>
    <div class="panel"><div class="panel-h"><h2>Today's checklist</h2><span><button class="link" data-act="sheetReminder" style="margin-right:14px">+ Reminder</button><button class="link" data-act="go" data-arg="tasks">Edit</button></span></div>
-    ${L.map(x => `<button class="it" data-act="${x.act}" data-arg="${esc(x.arg)}">${x.dragon ? '<span class="dr"></span>' : icon(x.icon, x.c)}<span class="t"><b>${esc(x.title)}</b><span>${esc(x.sub)}</span></span>${ck(x.done)}</button>`).join('')}
+    ${L.map(x => `<button class="it" data-act="${x.act}" data-arg="${esc(x.arg)}">${x.dragon ? '<span class="dr"></span>' : icon(x.icon, x.c)}<span class="t"><b>${esc(x.title)}</b><span>${esc(x.sub)}</span></span>${ck(x.done)}</button>`).join('') || '<div class="empty">Everything is hidden. Tap Edit to choose what to show.</div>'}
    </div>
    <div class="sec"><h2>Countdowns</h2><button class="link" data-act="go" data-arg="study">See all</button></div>
    ${cds.length ? `<div class="cds">${cds.map(c => `<button class="cdc ${c.cls}" data-act="${c.act}" data-arg="${c.arg}"><div class="d">${I[c.icon]}${c.days}<small>${c.days === 1 ? 'day' : 'days'}</small></div><b>${esc(c.title)}</b><span>${esc(c.sub)}</span></button>`).join('')}</div>` : `<div class="list"><div class="empty">Add exams, assignments, important dates or your zakat date to see countdowns here.</div></div>`}
@@ -720,7 +777,7 @@ function miniBars(vals, dates, max, color, label) {
 
 /* ---------- More ---------- */
 function vMore() {
-  const rows = [['search', 'search', 'c2', 'Search', 'Notes, people, reminders, azkar…'], ['reports', 'chart', 'c5', 'Reports', 'Monthly, yearly and year in review'], ['summary', 'chart', 'c2', 'Weekly summary', 'This week at a glance'], ['dates', 'gift', 'c6', 'Important dates', `${items('event').length} saved`], ['notes', 'note', 'c3', 'Notes', `${items('note').length} notes`], ['movies', 'film', 'c2', 'Movies', `${movies().filter(m => (m.data.status || 'want') === 'want').length} to watch${mvInbox().length ? ' · ' + mvInbox().length + ' in inbox' : ''}`], ['reminders', 'bell', 'c6', 'My reminders', `${items('reminder').filter(m => remNext(m, today())).length} upcoming`], ['tasks', 'tasks', 'c1', 'Checklist and tasks', 'Choose what shows on Today, add your own tasks'], ['settings', 'settings', 'c2', 'Settings', 'Reminders, times, backup']];
+  const rows = [['search', 'search', 'c2', 'Search', 'Notes, people, reminders, azkar…'], ['reports', 'chart', 'c5', 'Reports', 'Monthly, yearly and year in review'], ['summary', 'chart', 'c2', 'Weekly summary', 'This week at a glance'], ['dates', 'gift', 'c6', 'Important dates', `${items('event').length} saved`], ['notes', 'note', 'c3', 'Notes', `${items('note').length} notes`], ['movies', 'film', 'c2', 'Movies', `${movies().filter(m => (m.data.status || 'want') === 'want').length} to watch${mvInbox().length ? ' · ' + mvInbox().length + ' in inbox' : ''}`], ['reminders', 'bell', 'c6', 'My reminders', `${items('reminder').filter(m => remNext(m, calToday())).length} upcoming`], ['tasks', 'tasks', 'c1', 'Checklist and tasks', 'Choose what shows on Today, add your own tasks'], ['settings', 'settings', 'c2', 'Settings', 'Reminders, times, backup']];
   return `<div class="page">${pageTop('More')}<div class="wrap"><div class="list">${rows.map(r => `<button class="row" data-act="go" data-arg="${r[0]}">${icon(r[1], r[2])}<span class="t"><b>${r[3]}</b><span>${r[4]}</span></span>${I.chev}</button>`).join('')}</div></div></div>`;
 }
 
@@ -751,10 +808,10 @@ function vSummary() {
   const ps = prayerStats(from, t), qc = qadaCounts();
   const qmin = ds.reduce((a, d) => a + quranMinutes(d), 0), gd = ds.filter(isGymDay), gw = gd.filter(d => (day(d).gym || {}).status === 'went').length;
   const cm = ds.reduce((a, d) => a + (day(d).cardio || []).reduce((b, c) => b + (+c.min || 0), 0), 0);
-  const sl = ds.map(d => day(d).sleep).filter(x => x != null), wt = ds.map(d => day(d).water || 0);
+  const sl = ds.map(d => day(d).sleep).filter(x => x != null), wt = ds.map(d => day(d).water).filter(Boolean);
   const avg = a => a.length ? round(a.reduce((x, y) => x + y, 0) / a.length, 1) : 0;
   const sc = avg(ds.map(dailyScore));
-  const rows = [['Prayers prayed', `${ps.done} (${ps.pct}%)`], ['Prayers missed', ps.missed], ['Qada remaining', PR.reduce((a, p) => a + qc[p], 0)], ['Quran', `${qmin} min · now on page ${currentPage()}`], ['Gym', `${gw} of ${gd.length} days`], ['Cardio', `${cm} min`], ...langs().map(l => [l.data.name, `${ds.reduce((a, d) => a + langMinutes(l.id, d), 0)} min`]), ['Average sleep', sl.length ? `${avg(sl)} hours` : '–'], ['Average water', `${avg(wt)} L`]];
+  const rows = [['Prayers prayed', `${ps.done} (${ps.pct}%)`], ['Prayers missed', ps.missed], ['Qada remaining', PR.reduce((a, p) => a + qc[p], 0)], ['Quran', `${qmin} min · now on page ${currentPage()}`], ['Gym', `${gw} of ${gd.length} days`], ['Cardio', `${cm} min`], ...langs().map(l => [l.data.name, `${ds.reduce((a, d) => a + langMinutes(l.id, d), 0)} min`]), ['Average sleep', sl.length ? `${avg(sl)} hours` : '–'], ['Average water', wt.length ? `${avg(wt)} L` : '–']];
   return `<div class="page">${pageTop('This week', 'more')}<div class="wrap"><p class="muted" style="margin:0 6px">${fmtDate(from)} – ${fmtDate(t)}</p>
   <div class="score" style="margin-top:12px">${ring(Math.round(sc))}<div><h3>Average daily score</h3><p>Best day: ${fmtDate(ds.reduce((a, d) => dailyScore(d) > dailyScore(a) ? d : a, ds[0]))}</p></div></div>
   <div class="list">${rows.map(r => `<div class="row"><span class="t"><b>${esc(r[0])}</b></span><span class="r" style="color:var(--ink);font-weight:600">${esc(r[1])}</span></div>`).join('')}</div></div></div>`;
@@ -792,10 +849,11 @@ function vNotes() {
   return `<div class="page">${pageTop('Notes', 'more')}<div class="wrap"><div class="list">${L.length ? L.map(n => `<button class="row" data-act="sheetNote" data-arg="${n.id}">${icon('note', 'c3')}<span class="t"><b>${esc(n.data.title || 'Untitled')}</b><span>${esc((n.data.body || '').slice(0, 80))}</span></span></button>`).join('') : '<div class="empty">Write anything you want to keep</div>'}</div><button class="btn sec2 add" data-act="sheetNote">New note</button></div></div>`;
 }
 function vReminders() {
-  const t = today(), all = items('reminder').map(m => [m, remNext(m, t)]);
+  const t = calToday(), all = items('reminder').map(m => [m, remNext(m, t)]);
+  const rep = items('reminder').filter(m => !(remRep(m) === 'once' && remTimes(m).length === 1) && remOn(m, t)).flatMap(m => remTimes(m).map(tm => [m, tm])).sort((a, b) => toMin(a[1]) - toMin(b[1]));
   const up = all.filter(x => x[1]).sort((a, b) => a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0).map(x => x[0]), rest = all.filter(x => !x[1]).map(x => x[0]).reverse();
   const row = m => { const nx = remNext(m, t), n = nx ? diffDays(t, nx) : -1, rr = remRep(m) !== 'once'; if (rr || remTimes(m).length > 1) return `<div class="row">${icon('bell', 'c6')}<button class="t" style="text-align:left" data-act="sheetReminder" data-arg="${m.id}"><b>${esc(m.data.title)}</b><span>${esc(remWhen(m))}${m.data.note ? ' · ' + esc(m.data.note) : ''}</span></button>${n >= 0 ? `<span class="tag ${n <= 1 ? 'red' : ''}">${n === 0 ? 'Today' : n === 1 ? 'Tomorrow' : n + ' days'}</span>` : ''}</div>`; return `<div class="row"><button class="ck ${m.data.done ? 'on' : ''}" data-act="toggleReminder" data-arg="${m.id}">${I.check}</button><button class="t" style="text-align:left" data-act="sheetReminder" data-arg="${m.id}"><b>${esc(m.data.title)}</b><span>${fmtDate(m.data.date)} · ${fmt12(m.data.time)}${m.data.note ? ' · ' + esc(m.data.note) : ''}</span></button>${!m.data.done && n >= 0 ? `<span class="tag ${n <= 1 ? 'red' : ''}">${n === 0 ? 'Today' : n === 1 ? 'Tomorrow' : n + ' days'}</span>` : ''}</div>`; };
-  return `<div class="page">${pageTop('My reminders', 'more')}<div class="wrap"><div class="list">${up.length ? up.map(row).join('') : '<div class="empty">Add something you want to be reminded about</div>'}</div>
+  return `<div class="page">${pageTop('My reminders', 'more')}<div class="wrap">${rep.length ? `<div class="h2">Today</div><div class="list">${rep.map(([m, tm]) => { const dn = remDone(m, t, tm); return `<div class="row"><button class="ck ${dn ? 'on' : ''}" data-act="toggleRemAt" data-arg="${m.id}|${t}|${tm}" aria-label="Done">${I.check}</button><button class="t" style="text-align:left" data-act="sheetReminder" data-arg="${m.id}"><b>${esc(m.data.title)}</b><span>${fmt12(tm)}${m.data.note ? ' · ' + esc(m.data.note) : ''}</span></button></div>`; }).join('')}</div><div class="h2">Coming up</div>` : ''}<div class="list">${up.length ? up.map(row).join('') : '<div class="empty">Add something you want to be reminded about</div>'}</div>
   <button class="btn add" data-act="sheetReminder">Add reminder</button>
   ${rest.length ? `<div class="h2">Done and past</div><div class="list">${rest.slice(0, 30).map(row).join('')}</div>` : ''}</div></div>`;
 }
@@ -849,7 +907,7 @@ function relLocked() { return S.settings.relPin && !S.relOpen; }
 function vRelLock() {
   return `<div class="page">${pageTop('Relationships')}<div class="wrap"><div class="list center" style="padding:26px 18px"><div style="font-size:34px">🔒</div><p class="mt">Enter your PIN</p>
   <input id="rel-pin" class="inp mt center" type="password" inputmode="numeric" maxlength="8" autocomplete="off" style="font-size:24px;letter-spacing:8px">
-  <button class="btn full mt" data-act="relUnlock">Unlock</button><p class="small muted mt">Forgot it? Go to Settings → Relationships PIN → Remove, then sign in again.</p></div></div></div>`;
+  <button class="btn full mt" data-act="relUnlock">Unlock</button><p class="small muted mt">Forgot it? <button class="link" data-act="sheetPinForgot">Remove it with your Rise password</button></p></div></div></div>`;
 }
 function vRel() {
   if (relLocked()) return vRelLock();
@@ -883,11 +941,11 @@ function vPerson() {
 }
 /* ---------- Notifications ---------- */
 function importantSoon(days = 7) {
-  const t = today(), L = [], nt = S.settings.reminders.relNeutral && S.settings.relPin;
+  const t = calToday(), L = [], nt = S.settings.reminders.relNeutral && S.settings.relPin;
   const inWin = d => { const n = diffDays(t, d); return n >= 0 && n <= days; };
   for (const e of items('exam')) if (inWin(e.data.date)) L.push({ date: e.data.date, time: e.data.time, icon: 'cap', title: `${e.data.subject} ${e.data.type}`, sub: e.data.chapters || 'Exam', go: 'study' });
   for (const a of items('assignment')) if (!a.data.submitted && inWin(a.data.due)) L.push({ date: a.data.due, time: a.data.time, icon: 'doc', title: a.data.title, sub: 'Assignment due' + (a.data.subject ? ' · ' + a.data.subject : ''), go: 'study' });
-  for (const m of items('reminder')) for (let i = 0; i <= days; i++) { const d = addDays(t, i); if (remOn(m, d)) { const tt = remTimes(m).filter(tm => !remDone(m, d, tm)); if (tt.length) { L.push({ date: d, time: tt[0], icon: 'bell', title: m.data.title, sub: (tt.length > 1 ? tt.map(fmt12).join(', ') : m.data.note) || 'Reminder', go: 'reminders' }); if (remRep(m) !== 'once' && remRep(m) !== 'dates') break; } } }
+  for (const m of items('reminder')) for (let i = 0; i <= days; i++) { const d = addDays(t, i); if (remOn(m, d)) { const tt = remTimes(m).filter(tm => remOpen(m, d, tm)); if (tt.length) { L.push({ date: d, time: tt[0], icon: 'bell', title: m.data.title, sub: (tt.length > 1 ? tt.map(fmt12).join(', ') : m.data.note) || 'Reminder', go: 'reminders' }); if (remRep(m) !== 'once' && remRep(m) !== 'dates') break; } } }
   for (const p of relPeople()) { if (p.data.status === 'Ended') continue;
     for (const f of p.data.followups || []) if (!f.done && diffDays(t, f.date) <= days) L.push({ date: f.date < t ? t : f.date, time: f.time, icon: 'heart', title: nt ? 'Follow-up' : f.text, sub: nt ? 'Relationships' : p.data.name + (f.date < t ? ' · overdue' : ''), go: 'rel' });
     if (p.data.bday?.d) { const b = nextYearly(p.data.bday.m, p.data.bday.d); if (inWin(b)) L.push({ date: b, icon: 'gift', title: nt ? 'Birthday' : `${p.data.name}'s birthday`, sub: 'Relationships', go: 'rel' }); } }
@@ -895,11 +953,11 @@ function importantSoon(days = 7) {
   const z = zakatDates(); if (z?.first && inWin(z.first)) L.push({ date: z.first, icon: 'crescent', title: 'Zakat date', sub: `${z.z.data.hd} ${HM[z.z.data.hm - 1]}`, go: 'zakat' });
   return L.sort((a, b) => (a.date + (a.time || '')) < (b.date + (b.time || '')) ? -1 : 1);
 }
-function hasDueToday() { const t = today(); return importantSoon(0).some(x => x.date === t); }
+function hasDueToday() { const t = calToday(); return importantSoon(0).some(x => x.date === t); }
 function vNotifs() {
   const now = new Date(), start = new Date(now); start.setHours(0, 0, 0, 0);
   const got = buildReminders(start).filter(x => new Date(x.at) <= now && !/^(pr|gym|gym2)-/.test(x.tag)).sort((a, b) => a.at < b.at ? 1 : -1);
-  const soon = importantSoon(7), t = today();
+  const soon = importantSoon(7), t = calToday();
   const lbl = d => { const n = diffDays(t, d); return n === 0 ? 'Today' : n === 1 ? 'Tomorrow' : 'In ' + n + ' days'; };
   const hhmm = iso => { const d = new Date(iso); return fmt12(pad(d.getHours()) + ':' + pad(d.getMinutes())); };
   return `<div class="page">${pageTop('Notifications', 'today')}<div class="wrap">
@@ -1048,13 +1106,13 @@ function vSettings() {
   return `<div class="page">${pageTop('Settings', 'more')}<div class="wrap">
   <div class="h2">You</div><div class="list">
    <button class="row" data-act="sheetName"><span class="t"><b>Name</b><span>${esc(st.name)}</span></span>${I.chev}</button>
+   <button class="row" data-act="sheetRelPin"><span class="t"><b>Relationships PIN</b><span>${S.settings.relPin ? 'On' : 'Off'}</span></span>${I.chev}</button>
    <div class="row"><span class="t"><b>Look</b><span>Automatic switches to night after Maghrib</span></span></div>
    <div class="wrapchips" style="padding:0 0 12px">${[['auto', 'Automatic'], ['light', 'Day'], ['dark', 'Night']].map(([k, l]) => `<button class="pick ${st.theme === k ? 'on' : ''}" data-act="theme" data-arg="${k}">${l}</button>`).join('')}</div></div>
   <div class="h2">Prayers</div><div class="list">
    <button class="row" data-act="go" data-arg="importTimes"><span class="t"><b>Import prayer times</b><span>${lastT ? 'Awqaf times saved until ' + fmtDateY(lastT) : 'No Awqaf times yet · using estimated times'}</span></span>${I.chev}</button>
    <button class="row" data-act="sheetIqamah"><span class="t"><b>Iqamah times</b><span>${PR.map(p => `${PN[p]} ${st.iqamah[p]}`).join(' · ')} min</span></span>${I.chev}</button>
    <div class="row"><span class="t"><b>Hijri date adjustment</b><span>${hijriText(today())}</span></span><div class="stepper"><button data-act="hijriAdj" data-arg="-1">−</button><b style="min-width:30px;font-size:16px">${st.hijriAdjust > 0 ? '+' : ''}${st.hijriAdjust}</b><button data-act="hijriAdj" data-arg="1">+</button></div></div>
-   <button class="row" data-act="sheetRelPin"><span class="t"><b>Relationships PIN</b><span>${S.settings.relPin ? 'On' : 'Off'}</span></span>${I.chev}</button>
    <button class="row" data-act="sheetStart"><span class="t"><b>Count missed prayers from</b><span>${st.startDate ? fmtDateY(st.startDate) : '–'}</span></span>${I.chev}</button></div>
   <div class="h2">Goals and times</div><div class="list">
    <button class="row" data-act="sheetGymTimes"><span class="t"><b>Gym days and times</b><span>${st.gymDays.map(d => `${DOW[d]} ${fmt12(st.gymTimes[d])}`).join(' · ')}</span></span>${I.chev}</button>
@@ -1070,6 +1128,7 @@ function vSettings() {
   <div class="h2">App</div><div class="list">
    <button class="row" data-act="updateApp"><span class="t"><b>Check for updates</b><span>Version ${APP_VERSION} · get the newest version of Rise</span></span>${I.chev}</button></div>
   <div class="h2">Your data</div><div class="list">
+   ${failedList().length ? `<button class="row" data-act="sheetFailed"><span class="t"><b style="color:var(--danger)">Changes not saved</b><span>${plural(failedList().length, 'change')} · tap to see and try again</span></span>${I.chev}</button>` : ''}
    <button class="row" data-act="backup"><span class="t"><b>Backup</b><span>Save all your data to a file</span></span>${I.chev}</button>
    <button class="row" data-act="signOut"><span class="t"><b style="color:var(--danger)">Sign out</b><span>${esc(S.user.email)}</span></span></button></div>
   <p class="small muted center mt2">Rise · made for ${esc(st.name)}</p>
@@ -1273,12 +1332,14 @@ const MV_ON = {
 };
 
 /* ================= SHEETS ================= */
-function openSheet(html) { $('#sheet-root').innerHTML = `<div class="sheet-bg" data-act="closeBg"><div class="sheet" role="dialog"><div class="grab"></div>${html}</div></div>`; hydrateShots(); }
-function closeSheet() { if (isRecording()) stopRecording(); stopPlayback(); PH = null; MVS = null; $('#sheet-root').innerHTML = ''; }
+const REL_SHEETS = ['sheetPerson', 'sheetRelEvent', 'sheetRelFu'];
+function openSheet(html) { $('#sheet-root').hidden = false; $('#sheet-root').dataset.rel = ''; $('#sheet-root').innerHTML = `<div class="sheet-bg" data-act="closeBg"><div class="sheet" role="dialog"><div class="grab"></div>${html}</div></div>`; hydrateShots(); }
+function closeSheet() { if (isRecording()) stopRecording(); stopPlayback(); PH = null; MVS = null; $('#sheet-root').innerHTML = ''; $('#sheet-root').hidden = false; }
 const val = n => { const el = $(`#sheet-root [name="${n}"]`); return el ? el.value.trim() : ''; };
 const num = n => { const v = val(n); return v === '' ? null : +v; };
 const picked = n => $$(`#sheet-root [data-pick="${n}"].on`).map(b => b.dataset.v);
-const fld = (label, inner) => `<label class="f"><span>${label}</span>${inner}</label>`;
+// a real label only where there is one box to fill in; around buttons it would press the first button when the title is tapped
+const fld = (label, inner) => /<button|mv-shot-box/.test(inner) ? `<div class="f" role="group"><span>${label}</span>${inner}</div>` : `<label class="f"><span>${label}</span>${inner}</label>`;
 const inp = (name, value = '', type = 'text', extra = '') => `<input name="${name}" type="${type}" value="${esc(value ?? '')}" ${extra}>`;
 const picks = (name, opts, sel, multi = true) => `<div class="wrapchips">${opts.map(([v, l]) => `<button type="button" class="pick ${sel.includes(String(v)) ? 'on' : ''}" data-pick="${name}" data-multi="${multi ? 1 : 0}" data-v="${v}">${l}</button>`).join('')}</div>`;
 const saveBtns = (act, arg = '', delAct = '') => `<div class="actions">${delAct ? `<button class="btn danger" data-act="${delAct}" data-arg="${arg}">Delete</button>` : ''}<button class="btn" data-act="${act}" data-arg="${arg}">Save</button></div>`;
@@ -1291,7 +1352,7 @@ const SHEETS = {
     ${fld('What did you train?', picks('trained', TRAINED.map(x => [x, x]), g.trained || []))}${fld('Note', inp('note', g.note, 'text', 'placeholder="Optional"'))}${saveBtns('saveGym', date)}`);
   },
   sheetQuran(arg) {
-    const [date, id] = arg.split('|'); const q = id ? item(id) : null, last = quranLogs().at(-1);
+    const [date, id] = arg.split('|'); const q = id ? item(id) : null, last = quranLast();
     const page = q ? q.data.page : last ? last.data.page : '', sur = q ? q.data.surah : last ? last.data.surah : 0;
     openSheet(`<h2>${q ? 'Edit reading' : 'Log Quran reading'}</h2><p class="small muted">Where did you stop?</p>
     <div class="two">${fld('Page', inp('page', page, 'number', 'min="1" max="604" inputmode="numeric" data-on="pageSurah"'))}${fld('Ayah', inp('ayah', q?.data.ayah ?? '', 'number', 'min="1" inputmode="numeric"'))}</div>
@@ -1407,13 +1468,13 @@ const SHEETS = {
     ${fld('Days (for chosen days)', picks('weekdays', weekdayOpts, (t?.data.weekdays || []).map(String)))}${fld('Date (for once)', inp('date', t?.data.date || today(), 'date'))}${saveBtns('saveTask', id || '', id ? 'delItemAct' : '')}`);
   },
   sheetReminder(id) {
-    const m = id ? item(id) : null, later = new Date(Date.now() + 3600e3), rep = m ? remRep(m) : 'once', tt = m ? remTimes(m) : [`${pad(later.getHours())}:00`];
+    const m = id ? item(id) : null, later = new Date(Date.now() + 3600e3), rep = m ? remRep(m) : 'once', tt = m ? remTimes(m) : [`${pad(later.getHours())}:00`], dd = ymd(later); // the next full hour, also right after midnight
     openSheet(`<h2>${m ? 'Edit reminder' : 'New reminder'}</h2>${fld('Remind me to', inp('title', m?.data.title || '', 'text', 'placeholder="e.g. Take vitamins"'))}
     <div id="remmode" data-mode="${rep}">${fld('Repeat', picks('rrep', [['once', 'Once'], ['daily', 'Every day'], ['weekdays', 'Chosen days'], ['dates', 'Specific dates']], [rep], false))}
     <div class="only-weekdays">${fld('Days', picks('rwd', weekdayOpts, (m?.data.weekdays || []).map(String)))}</div>
     <div class="only-dates">${fld('Dates', calPicker('rdates', m?.data.dates || []))}</div>
-    <div class="only-once">${fld('Date', inp('date', m?.data.date || today(), 'date'))}</div>
-    <div class="only-range two">${fld('Starts', inp('rstart', m?.data.date || today(), 'date'))}${fld('Ends (optional)', inp('runtil', m?.data.until || '', 'date'))}</div></div>
+    <div class="only-once">${fld('Date', inp('date', m?.data.date || dd, 'date'))}</div>
+    <div class="only-range two">${fld('Starts', inp('rstart', m?.data.date || calToday(), 'date'))}${fld('Ends (optional)', inp('runtil', m?.data.until || '', 'date'))}</div></div>
     ${fld('Times', `<div id="rtimes">${tt.map(remTimeRow).join('')}</div><button type="button" class="link" data-act="addRemTime" style="margin:6px 2px">+ Add another time</button>`)}
     ${fld('Note', inp('note', m?.data.note || '', 'text', 'placeholder="Optional"'))}${saveBtns('saveReminder', id || '', id ? 'delItemAct' : '')}`);
   },
@@ -1445,9 +1506,11 @@ const SHEETS = {
   },
   sheetRelPin() {
     openSheet(`<h2>Relationships PIN</h2><p class="small muted">${S.settings.relPin ? 'Change or remove the PIN that locks the Relationships section.' : 'Choose a 4 to 8 digit PIN. You will need it each time you open Relationships.'}</p>
+    ${S.settings.relPin ? fld('Current PIN', '<input name="pin0" type="password" inputmode="numeric" maxlength="8" autocomplete="off">') : ''}
     ${fld('New PIN', '<input name="pin" type="password" inputmode="numeric" maxlength="8" autocomplete="off">')}${fld('Repeat PIN', '<input name="pin2" type="password" inputmode="numeric" maxlength="8" autocomplete="off">')}
-    <div class="actions">${S.settings.relPin ? '<button class="btn danger" data-act="relPinRemove">Remove PIN</button>' : ''}<button class="btn" data-act="saveRelPin">Save</button></div>`);
+    <div class="actions">${S.settings.relPin ? '<button class="btn danger" data-act="relPinRemove">Remove PIN</button>' : ''}<button class="btn" data-act="saveRelPin">Save</button></div>${S.settings.relPin ? '<button class="link mt" data-act="sheetPinForgot">Forgot your PIN?</button>' : ''}`);
   },
+  sheetPinForgot() { openSheet(`<h2>Forgot your PIN?</h2><p class="small muted">Enter the password you use to sign in to Rise. The PIN is removed and you can set a new one.</p>${fld('Rise password', '<input name="rpass" type="password" autocomplete="current-password">')}<div class="actions"><button class="btn" data-act="relPinReset">Remove PIN</button></div>`); },
   quickAdd() {
     const t = today(), ls = langs();
     const b = (act, arg, ic, c, label) => `<button class="qa" data-act="${act}" data-arg="${arg}">${icon(ic, c)}<span>${label}</span></button>`;
@@ -1460,6 +1523,7 @@ const SHEETS = {
   },
   sheetQadaAdd() { openSheet(`<h2>Add older missed prayers</h2><p class="small muted">For prayers missed before you started using Rise.</p>${fld('Prayer', picks('prayer', PR.map(p => [p, PN[p]]), ['fajr'], false))}${fld('How many', inp('count', '', 'number', 'inputmode="numeric"'))}${saveBtns('saveQadaAdd')}`); },
   sheetIqamah() { openSheet(`<h2>Iqamah after Adhan</h2><p class="small muted">Minutes after the Adhan.</p>${PR.map(p => `<div class="row"><span class="t"><b>${PN[p]}</b></span><input class="inp" name="iq_${p}" type="number" inputmode="numeric" value="${S.settings.iqamah[p]}" style="width:90px"></div>`).join('')}${saveBtns('saveIqamah')}`); },
+  sheetFailed() { const L = failedList(); openSheet(`<h2>Changes not saved</h2><p class="small muted">Supabase refused these changes. They are still on this phone.</p><div class="list">${L.map(f => `<div class="row"><span class="t"><b>${esc(failedText(f.op))}</b><span>${fmtDate(ymd(new Date(f.at)))} · ${esc(f.err)}</span></span></div>`).join('')}</div><div class="actions"><button class="btn danger" data-act="failedDrop">Discard</button><button class="btn" data-act="failedRetry">Try again</button></div>`); },
   sheetName() { openSheet(`<h2>Your name</h2>${fld('Name', inp('name', S.settings.name))}${saveBtns('saveName')}`); },
   sheetWaterGoal() { openSheet(`<h2>Water goal</h2>${fld('Litres a day', inp('goal', S.settings.waterGoal, 'number', 'step="0.25" inputmode="decimal"'))}${saveBtns('saveWaterGoal')}`); },
   sheetBodyRem() { openSheet(`<h2>Body reminder</h2>${fld('Day', `<select name="day">${DOWL.map((d, i) => `<option value="${i}" ${S.settings.bodyDay === i ? 'selected' : ''}>${d}</option>`).join('')}</select>`)}${fld('Time', inp('time', S.settings.bodyTime, 'time'))}${saveBtns('saveBodyRem')}`); },
@@ -1471,7 +1535,7 @@ const SHEETS = {
 function done(msg) { closeSheet(); render(); if (msg) toast(msg); }
 const need = (v, msg) => { if (v === '' || v == null || (typeof v === 'number' && isNaN(v))) { toast(msg); return false; } return true; };
 const ACT = {
-  go(v) { S.view = v; if (v === 'prayers') S.prayerDate = prayerDay(); if (v === 'importTimes') importPreview = null; closeSheet(); render(); window.scrollTo(0, 0); },
+  go(v, _, keepTab) { if (v === 'azkar' && !keepTab && !['azkar', 'azkarEdit', 'duaEdit'].includes(S.view)) S.azTab = ''; S.view = v; if (v === 'prayers') S.prayerDate = prayerDay(); if (v === 'importTimes') importPreview = null; closeSheet(); render(); window.scrollTo(0, 0); },
   closeBg(_, e) { if (e.target.classList.contains('sheet-bg')) closeSheet(); },
   pDay(n) { S.prayerDate = addDays(S.prayerDate, +n); render(); },
   pGoDate(d) { S.prayerDate = d; render(); window.scrollTo({ top: 300, behavior: 'smooth' }); },
@@ -1512,7 +1576,7 @@ const ACT = {
   saveGymTimes() { const st = S.settings; st.gymDays = picked('gdays').map(Number).sort(); for (let i = 0; i < 7; i++) st.gymTimes[i] = val('gt' + i) || st.gymTimes[i] || '18:30'; st.gymNudge = num('nudge') ?? 30; saveSettings(); done('Gym times saved'); },
   saveBody(id) { const data = { date: val('date') || today(), weight: num('weight'), navel: num('navel'), belly: num('belly') }; if (data.weight == null && data.navel == null && data.belly == null) return toast('Enter at least one measurement'); id ? updItem(id, data) : addItem('body', data); done('Measurement saved'); },
   saveEvent(id) { const data = { title: val('title'), day: num('day'), month: +val('month'), note: val('note') }; if (!need(data.title, 'Enter what it is') || !need(data.day, 'Enter the day')) return; id ? updItem(id, data) : addItem('event', data); done('Date saved'); },
-  saveZakat() { const hd = num('hd'), hm = +val('hm'); if (!need(hd, 'Enter the day')) return; const z = items('zakat')[0]; z ? updItem(z.id, { hd, hm }) : addItem('zakat', { hd, hm }); done('Zakat date saved'); },
+  saveZakat() { const hd = num('hd'), hm = +val('hm'); if (!need(hd, 'Enter the day')) return; if (hd < 1 || hd > 30) return toast('The day must be 1 to 30'); const z = items('zakat')[0]; z ? updItem(z.id, { hd, hm }) : addItem('zakat', { hd, hm }); done('Zakat date saved'); },
   delZakat() { if (!confirm('Remove your zakat date?')) return; const z = items('zakat')[0]; if (z) delItem(z.id); render(); },
   saveFast(id) { const data = { title: val('title'), total: num('total'), done: num('done') || 0 }; if (!need(data.title, 'Enter which fasts') || !need(data.total, 'Enter how many')) return; id ? updItem(id, data) : addItem('fast', data); done('Saved'); },
   fastDone(id) { const f = item(id); updItem(id, { done: Math.min(f.data.total, f.data.done + 1) }); render(); toast('Fast recorded'); },
@@ -1525,7 +1589,7 @@ const ACT = {
     const data = { title: val('title'), note: val('note'), repeat, times, time: times[0] || '', weekdays: [], dates: [], date: '', until: '' };
     if (!need(data.title, 'Enter what to remind you about')) return; if (!times.length) return toast('Add at least one time');
     if (repeat === 'once') { data.date = val('date'); if (!need(data.date, 'Pick a date')) return; if (times.every(tm => at(data.date, tm) < new Date())) return toast('That time has already passed'); }
-    if (repeat === 'daily' || repeat === 'weekdays') { data.date = val('rstart') || today(); data.until = val('runtil'); if (data.until && data.until < data.date) return toast('The end date is before the start date'); }
+    if (repeat === 'daily' || repeat === 'weekdays') { data.date = val('rstart') || calToday(); data.until = val('runtil'); if (data.until && data.until < data.date) return toast('The end date is before the start date'); }
     if (repeat === 'weekdays') { data.weekdays = picked('rwd').map(Number); if (!data.weekdays.length) return toast('Choose at least one day'); }
     if (repeat === 'dates') { const keep = id ? (item(id).data.dates || []).filter(d => d < calToday()) : []; data.dates = [...new Set([...keep, ...picked('rdates')])].sort(); if (!picked('rdates').length) return toast('Choose at least one date'); }
     const prev = id ? item(id).data : null, same = prev && JSON.stringify([prev.repeat || 'once', prev.date, prev.dates || [], prev.weekdays || []]) === JSON.stringify([repeat, data.date, data.dates, data.weekdays]);
@@ -1537,9 +1601,9 @@ const ACT = {
   addRemTime() { const box = $('#rtimes'), last = $$('#rtimes [name=rtime]').map(e => e.value).filter(Boolean).sort().pop() || '08:00', h = (Math.floor(toMin(last) / 60) + 3) % 24; box.insertAdjacentHTML('beforeend', remTimeRow(`${pad(h)}:${last.slice(3, 5)}`)); },
   delRemTime(_, e) { if ($$('#rtimes .rtime').length < 2) return toast('Keep at least one time'); e.target.closest('.rtime').remove(); },
   toggleRemAt(arg) { const [id, d, tm] = arg.split('|'), m = item(id); if (m.data.done && remRep(m) === 'once' && remTimes(m).length === 1) return ACT.toggleReminder(id);
-    const k = d + ' ' + tm, prev = m.data.doneAt || {}, was = !!prev[k], nx = { ...prev, [k]: !was }; if (!nx[k]) delete nx[k]; updItem(id, { doneAt: nx, done: false }); render(); if (was) toast('Unticked', () => { updItem(id, { doneAt: prev }); render(); }); },
+    const k = d + ' ' + tm, prev = m.data.doneAt || {}, was = !!prev[k], nx = { ...prev, [k]: !was }, old = addDays(calToday(), -60); for (const q of Object.keys(nx)) if (!nx[q] || q < old) delete nx[q]; updItem(id, { doneAt: nx, done: false }); render(); if (was) toast('Unticked', () => { updItem(id, { doneAt: prev }); render(); }); },
   toggleReminder(id) { const m = item(id), was = m.data.done; updItem(id, { done: !was }); render(); if (was) toast('Unticked', () => { updItem(id, { done: true }); render(); }); },
-  goAzkar(t) { S.azTab = t; ACT.go('azkar'); },
+  goAzkar(t) { S.azTab = t; ACT.go('azkar', null, true); },
   azTab(t) { S.azTab = t; render(); window.scrollTo(0, 0); if (t === 'duas') prefetchDuas(); },
   zikrTap(id) {
     const tab = S.azTab, z = zikrs().find(q => q.id === id), t = today(); if (!z) return;
@@ -1617,7 +1681,7 @@ const ACT = {
   },
   delPhrase(arg) { const id = arg.split('|')[0], path = item(id)?.data.audio; closeSheet(); deleteWithUndo(id, 'Phrase deleted'); render();
     if (path) setTimeout(() => { if (!item(id)) sb.storage.from('rise-audio').remove([path]).catch(() => {}); }, 9000); },
-  async relUnlock() { const v = $('#rel-pin').value; if (!v) return; if (await pinHash(v) === S.settings.relPin) { S.relOpen = true; render(); } else { toast('Wrong PIN'); $('#rel-pin').value = ''; } },
+  async relUnlock() { const v = $('#rel-pin').value; if (!v) return; if (await pinHash(v) === S.settings.relPin) { S.relOpen = true; $('#sheet-root').hidden = false; render(); } else { toast('Wrong PIN'); $('#rel-pin').value = ''; } },
   savePerson(id) {
     const name = val('name'); if (!need(name, 'Enter a name')) return;
     const bd = num('bd'), bm = +val('bm') || null, info = {}; for (const [k] of REL_INFO) { const v = val('i_' + k); if (v) info[k] = v; }
@@ -1636,8 +1700,16 @@ const ACT = {
   relFuDone(arg) { const [pid, fid] = arg.split('|'); updItem(pid, { followups: item(pid).data.followups.map(f => f.id === fid ? { ...f, done: !f.done } : f) }); render(); },
   relFuDel(arg) { const [pid, fid] = arg.split('|'); updItem(pid, { followups: item(pid).data.followups.filter(f => f.id !== fid) }); render(); },
   relDelete(id) { if (!confirm('Delete this person and everything saved about her? To keep the history, set the status to Ended instead.')) return; S.view = 'rel'; deleteWithUndo(id); render(); },
-  async saveRelPin() { const a = val('pin'), b = val('pin2'); if (!/^\d{4,8}$/.test(a)) return toast('Use 4 to 8 digits'); if (a !== b) return toast("PINs don't match"); S.settings.relPin = await pinHash(a); S.relOpen = true; saveSettings(); done('PIN saved'); },
-  relPinRemove() { if (!confirm('Remove the PIN?')) return; S.settings.relPin = null; saveSettings(); done('PIN removed'); },
+  async pinOk() { if (!S.settings.relPin) return true; const p = val('pin0'); if (!p) { toast('Enter your current PIN'); return false; } if (await pinHash(p) !== S.settings.relPin) { toast('Wrong current PIN'); return false; } return true; },
+  async relPinReset() {
+    const password = val('rpass'); if (!need(password, 'Enter your password')) return; if (!S.online || !sb) return toast("You're offline · this needs the internet");
+    const btn = $('#sheet-root [data-act="relPinReset"]'); btn.disabled = true;
+    const { error } = await sb.auth.signInWithPassword({ email: S.user.email, password });
+    if (error) { btn.disabled = false; return toast(isNetErr({ error, status: error.status }) ? 'No connection · try again' : 'Wrong password'); }
+    S.settings.relPin = null; saveSettings(); $('#sheet-root').hidden = false; done('PIN removed');
+  },
+  async saveRelPin() { if (!await ACT.pinOk()) return; const a = val('pin'), b = val('pin2'); if (!/^\d{4,8}$/.test(a)) return toast('Use 4 to 8 digits'); if (a !== b) return toast("PINs don't match"); S.settings.relPin = await pinHash(a); S.relOpen = true; saveSettings(); done('PIN saved'); },
+  async relPinRemove() { if (!await ACT.pinOk()) return; if (!confirm('Remove the PIN?')) return; S.settings.relPin = null; saveSettings(); done('PIN removed'); },
   qaWater(a) { const t = today(), prev = day(t).water || 0; setDay(t, x => { x.water = round((x.water || 0) + +a); }); closeSheet(); render(); toast(`Water ${round(prev + +a)} L`, () => { setDay(t, x => { x.water = prev; }); render(); }); },
   repMode(m) { S.repMode = m; render(); },
   repMove(n) { const t = parseYmd(today()); let Y = S.repYear || t.getFullYear(), M = S.repMonth ?? t.getMonth(); if ((S.repMode || 'year') === 'month') { M += +n; if (M < 0) { M = 11; Y--; } if (M > 11) { M = 0; Y++; } } else Y += +n; S.repYear = Y; S.repMonth = M; render(); },
@@ -1674,16 +1746,19 @@ const ACT = {
     if (queue.length && !confirm(`${plural(queue.length, 'change')} on this phone ${queue.length === 1 ? "hasn't" : "haven't"} reached Supabase yet (you're offline). Signing out now will delete ${queue.length === 1 ? 'it' : 'them'}. Sign out anyway?`)) return;
     if (!queue.length && !confirm('Sign out of Rise on this phone?')) return;
     try { localStorage.removeItem(cacheKey()); localStorage.removeItem(queueKey()); localStorage.removeItem(failedKey()); } catch { }
-    await idbDel(cacheKey()); forgetUser();
-    if (await ensureSb()) { const r = await withTimeout(sb.auth.signOut({ scope: S.online ? 'global' : 'local' }), 8000, null); if (!r || r.error) await sb.auth.signOut({ scope: 'local' }).catch(() => { }); }
+    await idbDel(cacheKey()); await idbDel(queueKey()); forgetUser();
+    if (await ensureSb()) { const r = await withTimeout(sb.auth.signOut({ scope: 'local' }), 8000, null); if (!r || r.error) await sb.auth.signOut({ scope: 'local' }).catch(() => { }); }
     try { localStorage.removeItem(AUTH_KEY); } catch { }
     location.reload();
   },
   updateApp() { updateApp(true); },
+  failedDrop() { if (!confirm('Discard these changes? This cannot be undone.')) return; localStorage.removeItem(failedKey()); done('Discarded'); },
+  failedRetry() { const ops = failedList().map(f => f.op); localStorage.removeItem(failedKey()); queue = [...(inflight ? [inflight] : []), ...ops, ...queue.filter(q => q !== inflight)]; saveQueue(); done('Trying again…'); flushSoon(100); },
   enablePush, testPush,
   authMode(m) { authMode = m; renderAuth(); },
   doAuth
 };
+for (const k of REL_SHEETS) { const f = SHEETS[k]; SHEETS[k] = a => { f(a); $('#sheet-root').dataset.rel = '1'; }; }
 Object.assign(ACT, SHEETS, MV_ACT);
 const ON = {
   relNote(el) { const id = el.dataset.arg; clearTimeout(ON._r); ON._r = setTimeout(() => updItem(id, { notes: el.value }), 700); },
@@ -1721,7 +1796,7 @@ function buildReminders(since) {
   const st = S.settings, r = st.reminders, now = since || new Date(), t = since ? ymd(since) : today(), out = [];
   const push = (when, title, body, tag, url = './') => { if (when > now) out.push({ at: when.toISOString(), title, body, tag, url }); };
   if (r.azkar) for (let i = 0; i < 7; i++) { const d = addDays(t, i), ad = day(d).azkar || {}; if (!ad.sabahDone) push(new Date(adhan(d, 'fajr').getTime() + 30 * 60e3), 'Morning azkar', 'أذكار الصباح · tap to start', `az-s-${d}`, './?v=azkar&t=sabah'); if (!ad.masaDone) push(new Date(adhan(d, 'maghrib').getTime() + 15 * 60e3), 'Evening azkar', 'أذكار المساء · tap to start', `az-m-${d}`, './?v=azkar&t=masa'); }
-  if (r.rel) for (const p of relPeople()) for (const f of (p.data.followups || [])) if (!f.done && diffDays(t, f.date) >= 0 && diffDays(t, f.date) <= 60) push(at(f.date, f.time || '10:00'), r.relNeutral ? 'Reminder' : `${p.data.name}: follow up`, r.relNeutral ? 'Open Rise for details' : f.text, `rf-${p.id}-${f.id}`, './?v=rel');
+  if (r.rel) for (const p of relPeople()) if (p.data.status !== 'Ended') for (const f of (p.data.followups || [])) if (!f.done && diffDays(t, f.date) >= 0 && diffDays(t, f.date) <= 60) push(at(f.date, f.time || '10:00'), r.relNeutral ? 'Reminder' : `${p.data.name}: follow up`, r.relNeutral ? 'Open Rise for details' : f.text, `rf-${p.id}-${f.id}`, './?v=rel');
   if (r.custom) for (const m of items('reminder')) { if (m.data.done) continue; const once = remRep(m) === 'once', span = once || remRep(m) === 'dates' ? 60 : 21;
     for (let i = 0; i <= span; i++) { const d = addDays(t, i); if (remOn(m, d)) for (const tm of remTimes(m)) if (!remDone(m, d, tm)) push(at(d, tm), m.data.title, m.data.note || 'Your reminder from Rise', once && remTimes(m).length === 1 ? `rm-${m.id}` : `rm-${m.id}-${d}-${tm.replace(':', '')}`, './?v=reminders'); } }
   for (let i = 0; i < 7; i++) {
@@ -1864,7 +1939,7 @@ async function doAuth() {
 /* ================= START ================= */
 async function startFor(user) {
   if (S.user && S.user.id === user.id) return;
-  S.user = { id: user.id, email: user.email }; loadQueue();
+  S.user = { id: user.id, email: user.email }; await loadQueue();
   try { localStorage.setItem('rise-last-user', JSON.stringify(S.user)); } catch { }
   const qs = new URLSearchParams(location.search), v = qs.get('v'); if (v && VIEWS[v]) S.view = v; if (qs.get('t')) S.azTab = qs.get('t');
   S.prayerDate = prayerDay();
@@ -1889,12 +1964,12 @@ function startRealtime() {
     const f = `user_id=eq.${S.user.id}`, ch = sb.channel('rise-' + S.user.id); rtChan = ch;
     const pend = (t, k) => queue.some(o => o.table === t && (o.key === k || o.match?.id === k));
     const soon = () => { clearTimeout(rtTimer); rtTimer = setTimeout(() => { saveCache(); if (!$('#sheet-root').innerHTML) render(); }, 300); };
-    ch.on('postgres_changes', { event: '*', schema: 'public', table: 'days', filter: f }, p => { const r = p.new; if (r?.day && !pend('days', r.day)) { S.days[r.day] = r.data; soon(); } })
+    ch.on('postgres_changes', { event: '*', schema: 'public', table: 'days', filter: f }, p => { const r = p.new; if (r?.day) srv['days:' + r.day] = r.data; if (r?.day && !pend('days', r.day)) { S.days[r.day] = r.data; soon(); } })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'items', filter: f }, p => {
         if (p.eventType === 'DELETE') { const id = p.old?.id; if (id && !pend('items', id)) { S.items = S.items.filter(i => i.id !== id); soon(); } return; }
-        const r = p.new; if (!r?.id || pend('items', r.id)) return; const i = S.items.findIndex(x => x.id === r.id);
+        const r = p.new; if (!r?.id) return; srv['items:' + r.id] = r.data; if (pend('items', r.id)) return; const i = S.items.findIndex(x => x.id === r.id);
         const it = { id: r.id, kind: r.kind, data: r.data, created_at: r.created_at }; if (i >= 0) S.items[i] = it; else S.items.push(it); soon(); })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'settings', filter: f }, p => { if (p.new?.data && !pend('settings', 'me')) { S.settings = mergeDef(p.new.data); soon(); } })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'settings', filter: f }, p => { if (p.new?.data) srv['settings:me'] = structuredClone(p.new.data); if (p.new?.data && !pend('settings', 'me')) { S.settings = mergeDef(p.new.data); soon(); } })
       .subscribe();
   } catch (e) { console.warn('realtime', e); }
 }
@@ -1942,6 +2017,6 @@ document.addEventListener('touchend', e => { if (!_sw) return; const p = e.chang
 let _lastY = 0;
 window.addEventListener('scroll', () => { const y = window.scrollY; const ns = document.querySelectorAll('.nav,.fab'); if (!ns.length) return; if (y > _lastY + 6 && y > 120) ns.forEach(n => n.classList.add('hide')); else if (y < _lastY - 6 || y < 120) ns.forEach(n => n.classList.remove('hide')); _lastY = y; }, { passive: true });
 window.__rise = { buildReminders: () => buildReminders() };
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { sendNow(); S.relOpen = false; if (S.view === 'person' && S.settings.relPin) { S.view = 'rel'; render(); } else if (S.view === 'rel') render(); } if (document.visibilityState === 'visible') { checkForUpdate(); if (S.user) { render(); checkNet().then(ok => { if (ok) { flush(); resyncReminders(); } }); } } });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { sendNow(); S.relOpen = false; S.hidAt = Date.now(); const rs = $('#sheet-root'), hide = S.settings.relPin && rs.innerHTML && rs.dataset.rel === '1'; if (hide) { rs.hidden = true; render(); /* comes back after the PIN, with what you typed */ } else if (S.view === 'person' && S.settings.relPin) { S.view = 'rel'; render(); } else if (S.view === 'rel') render(); } if (document.visibilityState === 'visible') { if (S.azTab !== 'duas' && Date.now() - (S.hidAt || Date.now()) > 36e5) S.azTab = ''; checkForUpdate(); if (S.user) { render(); checkNet().then(async ok => { if (ok) { await flush(); await refresh(); startRealtime(); resyncReminders(); } }); } } });
 setTimeout(checkForUpdate, 3000);
 setInterval(() => { if (S.user && !$('#sheet-root').innerHTML && document.activeElement?.tagName !== 'TEXTAREA' && document.activeElement?.tagName !== 'INPUT') { const night = document.body.classList.contains('night'); applyTheme(); if (night !== document.body.classList.contains('night')) render(); } }, 60000);
